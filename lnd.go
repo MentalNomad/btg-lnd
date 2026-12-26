@@ -20,12 +20,14 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcwallet/chain"
 	proxy "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/autopilot"
 	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/chanacceptor"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/cluster"
+	"github.com/lightningnetwork/lnd/contractcourt"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -34,6 +36,7 @@ import (
 	"github.com/lightningnetwork/lnd/monitoring"
 	"github.com/lightningnetwork/lnd/rpcperms"
 	"github.com/lightningnetwork/lnd/signal"
+	"github.com/lightningnetwork/lnd/sweep"
 	"github.com/lightningnetwork/lnd/tor"
 	"github.com/lightningnetwork/lnd/walletunlocker"
 	"github.com/lightningnetwork/lnd/watchtower"
@@ -45,20 +48,6 @@ import (
 )
 
 const (
-	// adminMacaroonFilePermissions is the file permission that is used for
-	// creating the admin macaroon file.
-	//
-	// Why 640 is safe:
-	// Assuming a reasonably secure Linux system, it will have a
-	// separate group for each user. E.g. a new user lnd gets assigned group
-	// lnd which nothing else belongs to. A system that does not do this is
-	// inherently broken already.
-	//
-	// Since there is no other user in the group, no other user can read
-	// admin macaroon unless the administrator explicitly allowed it. Thus
-	// there's no harm allowing group read.
-	adminMacaroonFilePermissions = 0640
-
 	// leaderResignTimeout is the timeout used when resigning from the
 	// leader role. This is kept short so LND can shut down quickly in case
 	// of a system failure or network partition making the cluster
@@ -483,6 +472,23 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 
 	defer cleanUp()
 
+	// A persisted nursery offer can have reached the network before a crash.
+	// Refuse startup before wallet configuration or rebroadcast can begin until
+	// publication and reorg reconciliation are implemented. Pass this same
+	// store to the server so offer authority and retirement share one lock.
+	nurseryStore, err := contractcourt.NewNurseryStore(
+		cfg.ActiveNetParams.GenesisHash, dbs.ChanStateDB,
+	)
+	if err != nil {
+		return mkErr("unable to inspect nursery offers", err)
+	}
+	if err := nurseryStore.CheckNoSweepOffers(); err != nil {
+		return mkErr("nursery offer startup guard", err)
+	}
+	if err := sweep.CheckPublishIntentJournal(dbs.ChanStateDB); err != nil {
+		return mkErr("sweep journal startup guard", err)
+	}
+
 	partialChainControl, walletConfig, cleanUp, err := implCfg.BuildWalletConfig(
 		ctx, dbs, &implCfg.AuxComponents, interceptorChain,
 		grpcListeners,
@@ -493,14 +499,34 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 
 	defer cleanUp()
 
+	// Install the marker fence before btcwallet starts and can resend its
+	// persisted unmined transactions. The wallet and pushtx must use the same
+	// concrete Core client; a wrapper would miss a send path.
+	if cfg.Bitcoin.Node == bitcoindBackendName {
+		coreSource, ok := partialChainControl.ChainSource.(*chain.BitcoindClient)
+		if !ok || walletConfig.ChainSource != coreSource {
+			return mkErr("nursery outbound fence",
+				fmt.Errorf("Core wallet and publisher chain sources differ"))
+		}
+		if err := coreSource.SetOutboundPermit(
+			nurseryStore.BeginOutbound,
+		); err != nil {
+			return mkErr("nursery outbound fence", err)
+		}
+	}
+
 	activeChainControl, cleanUp, err := implCfg.BuildChainControl(
 		partialChainControl, walletConfig,
 	)
 	if err != nil {
 		return mkErr("error loading chain control", err)
 	}
-
 	defer cleanUp()
+	if err := nurseryStore.SetCanonicalChainIO(
+		activeChainControl.ChainIO,
+	); err != nil {
+		return mkErr("nursery canonical chain reader", err)
+	}
 
 	// TODO(roasbeef): add rotation
 	idKeyDesc, err := activeChainControl.KeyRing.DeriveKey(
@@ -619,7 +645,8 @@ func Main(cfg *Config, lisCfg ListenerCfg, implCfg *ImplementationCfg,
 	// Set up the core server which will listen for incoming peer
 	// connections.
 	server, err := newServer(
-		ctx, cfg, cfg.Listeners, dbs, activeChainControl, &idKeyDesc,
+		ctx, cfg, cfg.Listeners, dbs, nurseryStore,
+		activeChainControl, &idKeyDesc,
 		activeChainControl.Cfg.WalletUnlockParams.ChansToRestore,
 		multiAcceptor, torController, tlsManager, leaderElector,
 		implCfg,
@@ -814,22 +841,14 @@ func bakeMacaroon(ctx context.Context, svc *macaroons.Service,
 	return mac.M().MarshalBinary()
 }
 
-// saveMacaroon bakes a macaroon with the specified macaroon permissions and
-// writes it to a file with the given filename and file permissions.
+// saveMacaroon keeps an existing private macaroon or bakes a new one and
+// publishes it without replacing another directory entry.
 func saveMacaroon(ctx context.Context, svc *macaroons.Service, filename string,
-	macaroonPermissions []bakery.Op, filePermissions os.FileMode) error {
+	macaroonPermissions []bakery.Op) error {
 
-	macaroonBytes, err := bakeMacaroon(ctx, svc, macaroonPermissions)
-	if err != nil {
-		return err
-	}
-	err = os.WriteFile(filename, macaroonBytes, filePermissions)
-	if err != nil {
-		_ = os.Remove(filename)
-		return err
-	}
-
-	return nil
+	return macaroons.EnsurePrivateFile(filename, func() ([]byte, error) {
+		return bakeMacaroon(ctx, svc, macaroonPermissions)
+	})
 }
 
 // genDefaultMacaroons checks for three default macaroon files and generates
@@ -844,34 +863,18 @@ func genDefaultMacaroons(ctx context.Context, svc *macaroons.Service,
 	// access invoice related calls. This is useful for merchants and other
 	// services to allow an isolated instance that can only query and
 	// modify invoices.
-	if !lnrpc.FileExists(invoiceFile) {
-		err := saveMacaroon(
-			ctx, svc, invoiceFile, invoicePermissions, 0644,
-		)
-		if err != nil {
-			return err
-		}
+	if err := saveMacaroon(ctx, svc, invoiceFile, invoicePermissions); err != nil {
+		return err
 	}
 
 	// Generate the read-only macaroon and write it to a file.
-	if !lnrpc.FileExists(roFile) {
-		err := saveMacaroon(
-			ctx, svc, roFile, readPermissions, 0644,
-		)
-		if err != nil {
-			return err
-		}
+	if err := saveMacaroon(ctx, svc, roFile, readPermissions); err != nil {
+		return err
 	}
 
 	// Generate the admin macaroon and write it to a file.
-	if !lnrpc.FileExists(admFile) {
-		err := saveMacaroon(
-			ctx, svc, admFile, adminPermissions(),
-			adminMacaroonFilePermissions,
-		)
-		if err != nil {
-			return err
-		}
+	if err := saveMacaroon(ctx, svc, admFile, adminPermissions()); err != nil {
+		return err
 	}
 
 	return nil

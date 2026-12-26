@@ -95,6 +95,16 @@ type ChannelLinkConfig struct {
 	// BestHeight returns the best known height.
 	BestHeight func() uint32
 
+	// CheckBTGFunding rejects an HTLC add when this link's persisted funding
+	// location is no longer canonical. Production BTG peers set this callback;
+	// nil keeps existing standalone switch tests independent of a chain.
+	CheckBTGFunding func() error
+
+	// BeginBTGFundingAdd holds a notifier admission permit from the funding
+	// check through the channel add mutation. A nil callback is permitted in
+	// standalone switch tests.
+	BeginBTGFundingAdd func() (func(), error)
+
 	// ForwardPackets attempts to forward the batch of htlcs through the
 	// switch. The function returns and error in case it fails to send one or
 	// more packets. The link's quit signal should be provided to allow
@@ -1638,6 +1648,32 @@ func (l *channelLink) randomFeeUpdateTimeout() time.Duration {
 	return time.Duration(prand.Int63n(upper-lower) + lower)
 }
 
+// beginBTGFundingAdd closes both admission directions before reporting an
+// uncertain or moved funding location to the peer. The returned permit must
+// be released immediately after the channel-state add mutation.
+func (l *channelLink) beginBTGFundingAdd() (func(), error) {
+	release := func() {}
+	var err error
+	if l.cfg.BeginBTGFundingAdd != nil {
+		release, err = l.cfg.BeginBTGFundingAdd()
+		if err == nil && release == nil {
+			err = errors.New("nil BTG funding add release")
+		}
+	} else if l.cfg.CheckBTGFunding != nil {
+		err = l.cfg.CheckBTGFunding()
+	}
+	if err != nil {
+		l.DisableAdds(Outgoing)
+		l.DisableAdds(Incoming)
+		l.failf(LinkFailureError{
+			code:          ErrBTGFundingLocation,
+			FailureAction: LinkFailureDisconnect,
+		}, "BTG funding admission check failed: %v", err)
+		return nil, err
+	}
+	return release, nil
+}
+
 // handleDownstreamUpdateAdd processes an UpdateAddHTLC packet sent from the
 // downstream HTLC Switch.
 func (l *channelLink) handleDownstreamUpdateAdd(ctx context.Context,
@@ -1686,6 +1722,14 @@ func (l *channelLink) handleDownstreamUpdateAdd(ctx context.Context,
 	// A new payment has been initiated via the downstream channel,
 	// so we add the new HTLC to our local log, then update the
 	// commitment chains.
+	releaseBTGAdd, err := l.beginBTGFundingAdd()
+	if err != nil {
+		l.mailBox.FailAdd(pkt)
+		return NewDetailedLinkError(
+			lnwire.NewTemporaryChannelFailure(nil),
+			OutgoingFailureLinkNotEligible,
+		)
+	}
 	htlc.ChanID = l.ChanID()
 	openCircuitRef := pkt.inKey()
 
@@ -1694,6 +1738,7 @@ func (l *channelLink) handleDownstreamUpdateAdd(ctx context.Context,
 	// we can securely enforce the fee buffer which is only relevant if we
 	// are the initiator of the channel.
 	index, err := l.channel.AddHTLC(htlc, &openCircuitRef)
+	releaseBTGAdd()
 	if err != nil {
 		// The HTLC was unable to be added to the state machine,
 		// as a result, we'll signal the switch to cancel the
@@ -4214,7 +4259,12 @@ func (l *channelLink) processRemoteUpdateAddHTLC(
 	// We just received an add request from an upstream peer, so we add it
 	// to our state machine, then add the HTLC to our "settle" list in the
 	// event that we know the preimage.
+	releaseBTGAdd, err := l.beginBTGFundingAdd()
+	if err != nil {
+		return err
+	}
 	index, err := l.channel.ReceiveHTLC(msg)
+	releaseBTGAdd()
 	if err != nil {
 		l.failf(LinkFailureError{code: ErrInvalidUpdate},
 			"unable to handle upstream add HTLC: %v", err)

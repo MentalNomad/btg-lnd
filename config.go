@@ -337,10 +337,10 @@ var (
 	// DefaultLndDir is the default directory where lnd tries to find its
 	// configuration file and store its data. This is a directory in the
 	// user's application data, for example:
-	//   C:\Users\<username>\AppData\Local\Lnd on Windows
-	//   ~/.lnd on Linux
-	//   ~/Library/Application Support/Lnd on MacOS
-	DefaultLndDir = btcutil.AppDataDir("lnd", false)
+	//   C:\Users\<username>\AppData\Local\Btg-lnd on Windows
+	//   ~/.btg-lnd on Linux
+	//   ~/Library/Application Support/Btg-lnd on MacOS
+	DefaultLndDir = btcutil.AppDataDir("btg-lnd", false)
 
 	// DefaultConfigFile is the default full path of lnd's configuration
 	// file.
@@ -358,7 +358,7 @@ var (
 	defaultBtcdDir         = btcutil.AppDataDir(btcdBackendName, false)
 	defaultBtcdRPCCertFile = filepath.Join(defaultBtcdDir, "rpc.cert")
 
-	defaultBitcoindDir = btcutil.AppDataDir(BitcoinChainName, false)
+	defaultBitcoindDir = btcutil.AppDataDir("btg-core", false)
 
 	defaultTorSOCKS   = net.JoinHostPort("localhost", strconv.Itoa(defaultTorSOCKSPort))
 	defaultTorDNS     = net.JoinHostPort(defaultTorDNSHost, strconv.Itoa(defaultTorDNSPort))
@@ -709,13 +709,14 @@ func DefaultConfig() Config {
 		WSPingInterval:    lnrpc.DefaultPingInterval,
 		WSPongWait:        lnrpc.DefaultPongWait,
 		Bitcoin: &lncfg.Chain{
+			RegTest:       true,
 			MinHTLCIn:     chainreg.DefaultBitcoinMinHTLCInMSat,
 			MinHTLCOut:    chainreg.DefaultBitcoinMinHTLCOutMSat,
 			BaseFee:       chainreg.DefaultBitcoinBaseFeeMSat,
 			FeeRate:       chainreg.DefaultBitcoinFeeRate,
 			TimeLockDelta: chainreg.DefaultBitcoinTimeLockDelta,
 			MaxLocalDelay: defaultMaxLocalCSVDelay,
-			Node:          btcdBackendName,
+			Node:          bitcoindBackendName,
 		},
 		BtcdMode: &lncfg.Btcd{
 			Dir:     defaultBtcdDir,
@@ -737,6 +738,7 @@ func DefaultConfig() Config {
 		BlockCacheSize:     defaultBlockCacheSize,
 		MaxPendingChannels: lncfg.DefaultMaxPendingChannels,
 		NoSeedBackup:       defaultNoSeedBackup,
+		NoNetBootstrap:     true,
 		MinBackoff:         defaultMinBackoff,
 		MaxBackoff:         defaultMaxBackoff,
 		ConnectionTimeout:  tor.DefaultConnTimeout,
@@ -839,6 +841,9 @@ func DefaultConfig() Config {
 		// Go zero values, which happen to be the historical defaults
 		// for those flags.
 		ProtocolOptions: &lncfg.ProtocolOptions{
+			NoAnchors:                true,
+			NoScriptEnforcedLease:    true,
+			NoOptionAnySegwit:        true,
 			OnionMsgPeerKbps:         onionmessage.DefaultPeerOnionMsgKbps,
 			OnionMsgPeerBurstBytes:   onionmessage.DefaultPeerOnionMsgBurstBytes,
 			OnionMsgGlobalKbps:       onionmessage.DefaultGlobalOnionMsgKbps,
@@ -874,7 +879,7 @@ func DefaultConfig() Config {
 		DB:                        lncfg.DefaultDB(),
 		Cluster:                   lncfg.DefaultCluster(),
 		RPCMiddleware:             lncfg.DefaultRPCMiddleware(),
-		ActiveNetParams:           chainreg.BitcoinTestNetParams,
+		ActiveNetParams:           chainreg.BTGRegressionNetParams,
 		ChannelCommitInterval:     defaultChannelCommitInterval,
 		PendingCommitInterval:     defaultPendingCommitInterval,
 		ChannelCommitBatchSize:    defaultChannelCommitBatchSize,
@@ -933,7 +938,15 @@ func LoadConfig(interceptor signal.Interceptor) (*Config, error) {
 	// their lnddir, then we should assume they intend to use the config
 	// file within it.
 	configFileDir := CleanAndExpandPath(preCfg.LndDir)
+	if IsBitcoinAppDataPath(configFileDir) {
+		return nil, fmt.Errorf("BTG candidate policy: Bitcoin application data " +
+			"directory cannot be used for the BTG candidate")
+	}
 	configFilePath := CleanAndExpandPath(preCfg.ConfigFile)
+	if IsBitcoinAppDataPath(configFilePath) {
+		return nil, fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"configuration file cannot be used for the BTG candidate")
+	}
 	switch {
 	// User specified --lnddir but no --configfile. Update the config file
 	// path to the lnd config directory, but don't require it to exist.
@@ -952,7 +965,6 @@ func LoadConfig(interceptor signal.Interceptor) (*Config, error) {
 				"not exist in %s", configFilePath)
 		}
 	}
-
 	// Next, load any additional configuration options from the file.
 	var configFileError error
 	cfg := preCfg
@@ -1018,6 +1030,239 @@ func LoadConfig(interceptor signal.Interceptor) (*Config, error) {
 	return cleanCfg, nil
 }
 
+// validateBTGCandidateConfig limits the first BTG candidate to its isolated
+// Core-backed regtest environment and gates features without a qualified
+// BTG transaction path.
+func validateBTGCandidateConfig(cfg *Config) error {
+	if cfg.Bitcoin == nil || !cfg.Bitcoin.RegTest ||
+		cfg.Bitcoin.MainNet || cfg.Bitcoin.TestNet3 ||
+		cfg.Bitcoin.TestNet4 || cfg.Bitcoin.SimNet || cfg.Bitcoin.SigNet {
+
+		return fmt.Errorf("only --bitcoin.regtest is supported")
+	}
+	if cfg.Bitcoin.Node != bitcoindBackendName {
+		return fmt.Errorf("only the Core-backed bitcoind backend is supported")
+	}
+	if cfg.DB == nil || cfg.DB.Backend != lncfg.BoltBackend {
+		return fmt.Errorf("only the Bolt database backend is supported in the BTG candidate")
+	}
+	if !cfg.NoNetBootstrap {
+		return fmt.Errorf("automatic graph and network bootstrapping are disabled in the BTG candidate")
+	}
+
+	if cfg.ProtocolOptions == nil {
+		return fmt.Errorf("protocol options are required")
+	}
+	protocol := cfg.ProtocolOptions
+	switch {
+	case !protocol.NoAnchors:
+		return fmt.Errorf("anchor commitments are not enabled in the BTG candidate")
+	case !protocol.NoScriptEnforcedLease:
+		return fmt.Errorf("script-enforced channel leases are not enabled in the BTG candidate")
+	case !protocol.NoOptionAnySegwit:
+		return fmt.Errorf("non-SegWit-v0 cooperative-close destinations are not enabled")
+	case protocol.NoStaticRemoteKey():
+		return fmt.Errorf("static-remote-key channels are required")
+	case protocol.TaprootChans || protocol.TaprootOverlayChans:
+		return fmt.Errorf("Taproot channel types are not enabled in the BTG candidate")
+	case protocol.RbfCoopClose:
+		return fmt.Errorf("RBF cooperative close is not enabled in the BTG candidate")
+	case protocol.OptionScidAlias || protocol.OptionZeroConf:
+		return fmt.Errorf("SCID alias and zero-conf channels are not enabled in the BTG candidate")
+	case protocol.WumboChans:
+		return fmt.Errorf("wumbo channels are not enabled in the BTG candidate")
+	case len(protocol.CustomMessage) != 0 || len(protocol.CustomInit) != 0 ||
+		len(protocol.CustomNodeAnn) != 0 || len(protocol.CustomInvoice) != 0:
+
+		return fmt.Errorf("custom protocol messages and feature bits are not enabled")
+	}
+
+	if cfg.NeutrinoMode == nil || cfg.RemoteSigner == nil ||
+		cfg.WtClient == nil || cfg.Watchtower == nil || cfg.Autopilot == nil ||
+		cfg.Tor == nil || cfg.BitcoindMode == nil {
+
+		return fmt.Errorf("candidate service configuration is incomplete")
+	}
+	if len(cfg.NeutrinoMode.AddPeers) != 0 ||
+		len(cfg.NeutrinoMode.ConnectPeers) != 0 ||
+		cfg.NeutrinoMode.AssertFilterHeader != "" ||
+		cfg.NeutrinoMode.BlockHeadersSource != "" ||
+		cfg.NeutrinoMode.FilterHeadersSource != "" {
+
+		return fmt.Errorf("Neutrino peer and header sources are not enabled in the BTG candidate")
+	}
+	switch {
+	case cfg.RemoteSigner.Enable:
+		return fmt.Errorf("remote signing is not enabled in the BTG candidate")
+	case cfg.WtClient.Active:
+		return fmt.Errorf("watchtower client services are not enabled in the BTG candidate")
+	case cfg.Watchtower.Active:
+		return fmt.Errorf("watchtower server services are not enabled in the BTG candidate")
+	case cfg.Autopilot.Active:
+		return fmt.Errorf("autopilot is not enabled in the BTG candidate")
+	case cfg.Tor.Active || cfg.Tor.V3:
+		return fmt.Errorf("Tor services are not enabled in the BTG candidate")
+	case cfg.NAT || len(cfg.RawExternalIPs) != 0 ||
+		len(cfg.ExternalIPs) != 0 || len(cfg.ExternalHosts) != 0:
+
+		return fmt.Errorf("external peer advertisement and NAT are not enabled")
+	case len(cfg.Bitcoin.DNSSeeds) != 0 ||
+		len(cfg.Bitcoin.SigNetSeedNode) != 0:
+
+		return fmt.Errorf("DNS peer discovery is not enabled in the BTG candidate")
+	case cfg.LetsEncryptDomain != "":
+		return fmt.Errorf("public TLS certificate provisioning is not enabled")
+	case len(cfg.RestCORS) != 0:
+		return fmt.Errorf("REST CORS is not enabled in the BTG candidate")
+	case cfg.Prometheus.Enabled():
+		return fmt.Errorf("Prometheus service is not enabled in the BTG candidate")
+	case cfg.Pprof != nil && cfg.Pprof.Profile != "" &&
+		!isLoopbackHostPort(cfg.Pprof.Profile):
+
+		return fmt.Errorf("pprof must listen on loopback")
+	}
+
+	if !isLoopbackHostPort(cfg.BitcoindMode.RPCHost) {
+		return fmt.Errorf("bitcoind RPC must use a loopback address")
+	}
+	for _, zmqAddr := range []string{
+		cfg.BitcoindMode.ZMQPubRawBlock,
+		cfg.BitcoindMode.ZMQPubRawTx,
+	} {
+		if zmqAddr != "" && !isLoopbackHostPort(strings.TrimPrefix(
+			zmqAddr, "tcp://",
+		)) {
+
+			return fmt.Errorf("bitcoind ZMQ endpoints must use loopback addresses")
+		}
+	}
+
+	for _, peer := range cfg.AddPeers {
+		_, host, err := lncfg.ParseLNAddressPubkey(peer)
+		if err != nil {
+			return fmt.Errorf("invalid candidate peer address %q: %w", peer, err)
+		}
+		if !isPrivatePeerAddress(host) {
+			return fmt.Errorf("peer %q is not a private IP address", peer)
+		}
+	}
+	for _, listener := range append(
+		append([]net.Addr{}, cfg.RPCListeners...), cfg.RESTListeners...,
+	) {
+		if !isLoopbackAddr(listener) {
+			return fmt.Errorf("RPC and REST listeners must use loopback addresses")
+		}
+	}
+	for _, listener := range cfg.Listeners {
+		if !isLoopbackAddr(listener) {
+			return fmt.Errorf("peer listeners must use loopback addresses")
+		}
+	}
+
+	return nil
+}
+
+// IsBitcoinLndPath rejects the upstream default data directory and paths
+// within it, including existing symlink aliases, before reading its config
+// or opening a wallet.
+func IsBitcoinLndPath(path string) bool {
+	return isWithinDir(path, btcutil.AppDataDir("lnd", false))
+}
+
+// IsBitcoinLncliPath rejects the upstream CLI profile directory, which can
+// contain saved macaroon credentials and TLS certificates.
+func IsBitcoinLncliPath(path string) bool {
+	return isWithinDir(path, btcutil.AppDataDir("lncli", false))
+}
+
+// IsBitcoinAppDataPath covers the standard Bitcoin Core, LND and lncli roots.
+// It includes existing symlink aliases through isWithinDir.
+func IsBitcoinAppDataPath(path string) bool {
+	return IsBitcoinLndPath(path) ||
+		IsBitcoinLncliPath(path) ||
+		isWithinDir(path, btcutil.AppDataDir("bitcoin", false))
+}
+
+func isWithinDir(path, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	path, err := filepath.Abs(CleanAndExpandPath(path))
+	if err != nil {
+		return false
+	}
+	root, err = filepath.Abs(CleanAndExpandPath(root))
+	if err != nil {
+		return false
+	}
+	within := func(path, root string) bool {
+		rel, err := filepath.Rel(root, path)
+		return err == nil && rel != ".." &&
+			!strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if within(path, root) {
+		return true
+	}
+	return within(resolveExistingPrefix(path), resolveExistingPrefix(root))
+}
+
+// resolveExistingPrefix follows symlinks through the longest existing prefix
+// and then appends any not-yet-created path components.
+func resolveExistingPrefix(path string) string {
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return path
+		}
+		suffix = append(suffix, filepath.Base(path))
+		path = parent
+	}
+}
+
+func isLoopbackAddr(addr net.Addr) bool {
+	if lncfg.IsUnix(addr) {
+		return true
+	}
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	return ok && tcpAddr.IP != nil && tcpAddr.IP.IsLoopback()
+}
+
+func isLoopbackHostPort(hostPort string) bool {
+	host := hostPort
+	if strings.Contains(hostPort, "://") {
+		parts := strings.SplitN(hostPort, "://", 2)
+		host = parts[1]
+	}
+	if splitHost, _, err := net.SplitHostPort(host); err == nil {
+		host = splitHost
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isPrivatePeerAddress(address string) bool {
+	host := address
+	if splitHost, _, err := net.SplitHostPort(address); err == nil {
+		host = splitHost
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast())
+}
+
 // ValidateConfig check the given configuration to be sane. This makes sure no
 // illegal values or combination of values are set. All file system paths are
 // normalized. The cleaned up config is returned on success.
@@ -1039,6 +1284,10 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	// If the provided lnd directory is not the default, we'll modify the
 	// path to all of the files and directories that will live within it.
 	lndDir := CleanAndExpandPath(cfg.LndDir)
+	if IsBitcoinAppDataPath(lndDir) {
+		return nil, fmt.Errorf("BTG candidate policy: Bitcoin application data " +
+			"directory cannot be used for the BTG candidate")
+	}
 	if lndDir != DefaultLndDir {
 		cfg.DataDir = filepath.Join(lndDir, defaultDataDirname)
 		cfg.LetsEncryptDir = filepath.Join(
@@ -1146,6 +1395,18 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	cfg.WalletUnlockPasswordFile = CleanAndExpandPath(
 		cfg.WalletUnlockPasswordFile,
 	)
+	for _, candidatePath := range []string{
+		cfg.DataDir, cfg.TLSCertPath, cfg.TLSKeyPath,
+		cfg.AdminMacPath, cfg.ReadMacPath, cfg.InvoiceMacPath,
+		cfg.LogDir, cfg.BackupFilePath, cfg.WalletUnlockPasswordFile,
+		cfg.LetsEncryptDir, cfg.Watchtower.TowerDir,
+		cfg.Tor.PrivateKeyPath, cfg.Tor.WatchtowerKeyPath,
+	} {
+		if IsBitcoinAppDataPath(candidatePath) {
+			return nil, fmt.Errorf("BTG candidate policy: Bitcoin application " +
+				"data and credential paths cannot be used")
+		}
+	}
 
 	// Ensure that the user didn't attempt to specify negative values for
 	// any of the autopilot params.
@@ -1372,7 +1633,7 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	}
 	if cfg.Bitcoin.RegTest {
 		numNets++
-		cfg.ActiveNetParams = chainreg.BitcoinRegTestNetParams
+		cfg.ActiveNetParams = chainreg.BTGRegressionNetParams
 	}
 	if cfg.Bitcoin.SimNet {
 		numNets++
@@ -1448,6 +1709,31 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	err = cfg.Bitcoin.Validate(minTimeLockDelta, funding.MinBtcRemoteDelay)
 	if err != nil {
 		return nil, mkErr("error validating bitcoin params: %v", err)
+	}
+	if !cfg.Bitcoin.RegTest || cfg.Bitcoin.MainNet ||
+		cfg.Bitcoin.TestNet3 || cfg.Bitcoin.TestNet4 ||
+		cfg.Bitcoin.SimNet || cfg.Bitcoin.SigNet ||
+		cfg.Bitcoin.Node != bitcoindBackendName {
+
+		return nil, mkErr("BTG candidate policy: only Core-backed " +
+			"--bitcoin.regtest is supported")
+	}
+	for _, corePath := range []string{
+		cfg.BitcoindMode.Dir, cfg.BitcoindMode.ConfigPath,
+		cfg.BitcoindMode.RPCCookie,
+	} {
+		if IsBitcoinAppDataPath(corePath) {
+			return nil, mkErr("BTG candidate policy: Bitcoin application " +
+				"data and credential paths cannot be used")
+		}
+	}
+	if cfg.Bitcoin.Node == bitcoindBackendName &&
+		cfg.BitcoindMode.RPCCookie == "" &&
+		(cfg.BitcoindMode.RPCUser == "" ||
+			cfg.BitcoindMode.RPCPass == "") {
+
+		return nil, mkErr("BTG candidate policy: explicit Core RPC " +
+			"cookie or both RPC credentials are required")
 	}
 
 	switch cfg.Bitcoin.Node {
@@ -1659,7 +1945,7 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	// default to only listening on localhost for hidden service
 	// connections.
 	if len(cfg.RawListeners) == 0 {
-		addr := fmt.Sprintf(":%d", defaultPeerPort)
+		addr := fmt.Sprintf("127.0.0.1:%d", defaultPeerPort)
 		if cfg.Tor.Active && !cfg.Tor.SkipProxyForClearNetTargets {
 			addr = fmt.Sprintf("localhost:%d", defaultPeerPort)
 		}
@@ -1768,6 +2054,10 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 					"connection listener: %s", p2pListener)
 			}
 		}
+	}
+
+	if err := validateBTGCandidateConfig(&cfg); err != nil {
+		return nil, mkErr("BTG candidate policy: %v", err)
 	}
 
 	// Ensure that the specified minimum backoff is below or equal to the

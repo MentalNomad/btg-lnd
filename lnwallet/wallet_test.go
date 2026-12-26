@@ -4,9 +4,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/input"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,6 +17,30 @@ type leaseOptionsController struct {
 	*mockWalletController
 
 	leaseOpts LeaseOutputOptions
+}
+
+func TestVerifyFundingInputsRejectsMalformedWitnessScriptTable(t *testing.T) {
+	activationHeight := uint32(1)
+	wallet := &LightningWallet{Cfg: Config{NetParams: chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	}}}
+
+	t.Run("short table", func(t *testing.T) {
+		tx := wire.NewMsgTx(2)
+		outpoint := &wire.OutPoint{}
+		tx.AddTxIn(wire.NewTxIn(outpoint, nil, nil))
+		tx.AddTxIn(wire.NewTxIn(outpoint, nil, nil))
+		err := wallet.verifyFundingInputs(tx, []*input.Script{{}})
+		require.ErrorContains(t, err, "only 1 witness scripts were supplied")
+	})
+
+	t.Run("nil entry", func(t *testing.T) {
+		tx := wire.NewMsgTx(2)
+		outpoint := &wire.OutPoint{}
+		tx.AddTxIn(wire.NewTxIn(outpoint, nil, nil))
+		err := wallet.verifyFundingInputs(tx, []*input.Script{nil})
+		require.ErrorContains(t, err, "missing witness script for funding input 0")
+	})
 }
 
 // LeaseOutputWithOptions records the options passed through the wallet wrapper.

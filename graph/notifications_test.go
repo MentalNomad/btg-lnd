@@ -224,6 +224,42 @@ func (m *mockChain) GetBlockHash(blockHeight int64) (*chainhash.Hash, error) {
 	return &hash, nil
 }
 
+func (m *mockChain) GetUtxo(op *wire.OutPoint, pkScript []byte,
+	heightHint uint32, _ <-chan struct{}) (*wire.TxOut, error) {
+
+	m.RLock()
+	defer m.RUnlock()
+
+	var output *wire.TxOut
+	for height := heightHint; height <= uint32(m.bestHeight); height++ {
+		hash, ok := m.blockIndex[height]
+		if !ok {
+			continue
+		}
+		block, ok := m.blocks[hash]
+		if !ok {
+			continue
+		}
+		for _, tx := range block.Transactions {
+			if tx.TxHash() == op.Hash && int(op.Index) < len(tx.TxOut) {
+				candidate := tx.TxOut[op.Index]
+				if bytes.Equal(candidate.PkScript, pkScript) {
+					output = candidate
+				}
+			}
+			for _, input := range tx.TxIn {
+				if input.PreviousOutPoint == *op {
+					output = nil
+				}
+			}
+		}
+	}
+	if output == nil {
+		return nil, fmt.Errorf("output %v is not unspent on best chain", op)
+	}
+	return output, nil
+}
+
 func (m *mockChain) addBlock(block *wire.MsgBlock, height uint32, nonce uint32) {
 	m.Lock()
 	block.Header.Nonce = nonce

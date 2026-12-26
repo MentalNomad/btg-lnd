@@ -404,7 +404,7 @@ func TestBabyOutputSerialization(t *testing.T) {
 type nurseryTestContext struct {
 	nursery     *UtxoNursery
 	notifier    *sweep.MockNotifier
-	chainIO     *mock.ChainIO
+	chainIO     *nurseryTestChainIO
 	publishChan chan wire.MsgTx
 	store       *nurseryStoreInterceptor
 	restart     func() bool
@@ -412,6 +412,53 @@ type nurseryTestContext struct {
 	sweeper     *mockSweeperFull
 	timeoutChan chan chan time.Time
 	t           *testing.T
+}
+
+// nurseryTestChainIO retains the exact mock blocks used for confirmations so
+// a restarted nursery can validate its persisted kindergarten height.
+type nurseryTestChainIO struct {
+	mock.ChainIO
+	blocks map[int64]*wire.MsgBlock
+}
+
+func (c *nurseryTestChainIO) GetBlockHash(height int64) (
+	*chainhash.Hash, error) {
+
+	block := c.blocks[height]
+	if block == nil {
+		return nil, fmt.Errorf("no mock block at %d", height)
+	}
+	hash := block.BlockHash()
+	return &hash, nil
+}
+
+func (c *nurseryTestChainIO) GetBlock(hash *chainhash.Hash) (
+	*wire.MsgBlock, error) {
+
+	for _, block := range c.blocks {
+		if block.BlockHash() == *hash {
+			return block, nil
+		}
+	}
+	return nil, fmt.Errorf("no mock block %v", hash)
+}
+
+func (ctx *nurseryTestContext) confirmTx(tx *wire.MsgTx,
+	height uint32) error {
+
+	block := ctx.chainIO.blocks[int64(height)]
+	if block == nil {
+		block = &wire.MsgBlock{
+			Header: wire.BlockHeader{Nonce: height},
+		}
+		ctx.chainIO.blocks[int64(height)] = block
+	}
+	block.AddTransaction(tx)
+	if ctx.chainIO.BestHeight < int32(height) {
+		ctx.chainIO.BestHeight = int32(height)
+	}
+	hash := tx.TxHash()
+	return ctx.notifier.ConfirmTx(&hash, height)
 }
 
 func createNurseryTestContext(t *testing.T,
@@ -444,8 +491,9 @@ func createNurseryTestContext(t *testing.T,
 
 	timeoutChan := make(chan chan time.Time)
 
-	chainIO := &mock.ChainIO{
-		BestHeight: 0,
+	chainIO := &nurseryTestChainIO{
+		ChainIO: mock.ChainIO{BestHeight: 0},
+		blocks:  make(map[int64]*wire.MsgBlock),
 	}
 
 	sweeper := newMockSweeperFull(t)
@@ -468,7 +516,8 @@ func createNurseryTestContext(t *testing.T,
 		PublishTransaction: func(tx *wire.MsgTx, _ string) error {
 			return publishFunc(tx, "nursery")
 		},
-		Budget: DefaultBudgetConfig(),
+		BeforePublish: func(*wire.MsgTx) error { return nil },
+		Budget:        DefaultBudgetConfig(),
 	}
 
 	nursery := NewUtxoNursery(&nurseryCfg)
@@ -532,30 +581,10 @@ func (ctx *nurseryTestContext) finish() {
 	// Add a final restart point in this state
 	ctx.restart()
 
-	// We assume that when finish is called, nursery has finished all its
-	// goroutines. This implies that the waitgroup is empty.
-	signalChan := make(chan struct{})
-	go func() {
-		ctx.nursery.wg.Wait()
-		close(signalChan)
-	}()
-
-	// The only goroutine that is still expected to be running is
-	// incubator(). Simulate exit of this goroutine.
-	ctx.nursery.wg.Done()
-
-	// We now expect the Wait to succeed.
-	select {
-	case <-signalChan:
-	case <-time.After(time.Second):
-		ctx.t.Fatalf("lingering goroutines detected after test " +
-			"is finished")
-	}
-
-	// Restore waitgroup state to what it was before.
-	ctx.nursery.wg.Add(1)
-
-	ctx.nursery.Stop()
+	// Confirmation subscriptions now remain live through the notifier's
+	// reorg safety depth. Stop closes quit and waits for those watchers as
+	// well as the block incubator to exit.
+	require.NoError(ctx.t, ctx.nursery.Stop())
 
 	// We should have consumed and asserted all published transactions in
 	// our unit tests.
@@ -587,7 +616,9 @@ func (ctx *nurseryTestContext) finish() {
 
 func createOutgoingRes(onLocalCommitment bool) *lnwallet.OutgoingHtlcResolution {
 	// Set up an outgoing htlc resolution to hand off to nursery.
-	closeTx := &wire.MsgTx{}
+	closeTx := &wire.MsgTx{
+		TxOut: []*wire.TxOut{{Value: 10000}},
+	}
 
 	htlcOp := wire.OutPoint{
 		Hash:  closeTx.TxHash(),
@@ -611,12 +642,13 @@ func createOutgoingRes(onLocalCommitment bool) *lnwallet.OutgoingHtlcResolution 
 					Witness:          [][]byte{{}},
 				},
 			},
-			TxOut: []*wire.TxOut{
-				{},
-			},
+			TxOut: []*wire.TxOut{{Value: 10000}},
 		}
 
 		outgoingRes.SignedTimeoutTx = timeoutTx
+		outgoingRes.ClaimOutpoint = wire.OutPoint{
+			Hash: timeoutTx.TxHash(), Index: 0,
+		}
 		outgoingRes.CsvDelay = 2
 	} else {
 		outgoingRes.ClaimOutpoint = htlcOp
@@ -649,6 +681,58 @@ func incubateTestOutput(t *testing.T, nursery *UtxoNursery,
 	assertNurseryReport(t, nursery, 1, expectedStage, 10000)
 
 	return outgoingRes
+}
+
+// TestNurseryCribPublishIntent checks that a direct first-stage HTLC timeout
+// never reaches the wallet when its durable prepublication callback is absent
+// or fails, and that callback mutation cannot alter the wallet's transaction.
+func TestNurseryCribPublishIntent(t *testing.T) {
+	tx := wire.NewMsgTx(2)
+	tx.LockTime = 7
+	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Index: 1}})
+	tx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: []byte{0x51}})
+	baby := &babyOutput{timeoutTx: tx}
+	published := 0
+	nursery := NewUtxoNursery(&NurseryConfig{
+		PublishTransaction: func(*wire.MsgTx, string) error {
+			published++
+			return fmt.Errorf("stop before notifier")
+		},
+	})
+
+	err := nursery.sweepCribOutput(10, baby)
+	require.ErrorContains(t, err, "recorder is absent")
+	require.Zero(t, published)
+
+	journalErr := fmt.Errorf("journal unavailable")
+	nursery.cfg.BeforePublish = func(*wire.MsgTx) error {
+		return journalErr
+	}
+	err = nursery.sweepCribOutput(10, baby)
+	require.ErrorIs(t, err, journalErr)
+	require.Zero(t, published)
+
+	journaled := false
+	nursery.cfg.BeforePublish = func(copy *wire.MsgTx) error {
+		require.Equal(t, tx.TxHash(), copy.TxHash())
+		journaled = true
+		copy.LockTime = 88
+		return nil
+	}
+	stopErr := fmt.Errorf("stop before notifier")
+	nursery.cfg.PublishTransaction = func(sent *wire.MsgTx,
+		_ string) error {
+
+		require.True(t, journaled)
+		require.NotSame(t, tx, sent)
+		require.Equal(t, uint32(7), sent.LockTime)
+		published++
+		return stopErr
+	}
+	err = nursery.sweepCribOutput(10, baby)
+	require.ErrorIs(t, err, stopErr)
+	require.Equal(t, 1, published)
+	require.Equal(t, uint32(7), tx.LockTime)
 }
 
 // TestRejectedCribTransaction makes sure that our nursery does not fail to
@@ -735,8 +819,7 @@ func TestRejectedCribTransaction(t *testing.T) {
 
 			// Confirm the timeout tx. This should promote the
 			// HTLC to KNDR state.
-			timeoutTxHash := outgoingRes.SignedTimeoutTx.TxHash()
-			err = ctx.notifier.ConfirmTx(&timeoutTxHash, 126)
+			err = ctx.confirmTx(outgoingRes.SignedTimeoutTx, 126)
 			require.NoError(t, err)
 
 			// Wait for output to be promoted in store to KNDR.
@@ -867,8 +950,7 @@ func testNurseryOutgoingHtlcSuccessOnLocal(t *testing.T,
 	}
 
 	// Confirm the timeout tx. This should promote the HTLC to KNDR state.
-	timeoutTxHash := outgoingRes.SignedTimeoutTx.TxHash()
-	if err := ctx.notifier.ConfirmTx(&timeoutTxHash, 126); err != nil {
+	if err := ctx.confirmTx(outgoingRes.SignedTimeoutTx, 126); err != nil {
 		t.Fatal(err)
 	}
 
@@ -907,7 +989,11 @@ func testNurseryOutgoingHtlcSuccessOnRemote(t *testing.T,
 	// resolving remote commitment tx.
 	//
 	// TODO(joostjager): This is probably not correct?
-	err := ctx.notifier.ConfirmTx(&outgoingRes.ClaimOutpoint.Hash, 124)
+	closeTx := &wire.MsgTx{
+		TxOut: []*wire.TxOut{{Value: 10000}},
+	}
+	require.Equal(t, outgoingRes.ClaimOutpoint.Hash, closeTx.TxHash())
+	err := ctx.confirmTx(closeTx, 124)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -989,6 +1075,24 @@ func newNurseryStoreInterceptor(ns NurseryStorer) *nurseryStoreInterceptor {
 	}
 }
 
+func (i *nurseryStoreInterceptor) CreateSweepOffer(kid *kidOutput,
+	blockHash chainhash.Hash) (*NurserySweepOffer, error) {
+
+	return i.ns.CreateSweepOffer(kid, blockHash)
+}
+
+func (i *nurseryStoreInterceptor) AcknowledgeSweeperAdmission(
+	admission sweep.NurseryAdmission) error {
+
+	return i.ns.AcknowledgeSweeperAdmission(admission)
+}
+
+func (i *nurseryStoreInterceptor) RevokeSweepOfferAdmission(
+	admission sweep.NurseryAdmission) error {
+
+	return i.ns.RevokeSweepOfferAdmission(admission)
+}
+
 func (i *nurseryStoreInterceptor) Incubate(kidOutputs []kidOutput,
 	babyOutputs []babyOutput) error {
 
@@ -1011,6 +1115,12 @@ func (i *nurseryStoreInterceptor) PreschoolToKinder(kidOutput *kidOutput,
 	i.preschoolToKinderChan <- struct{}{}
 
 	return err
+}
+
+func (i *nurseryStoreInterceptor) RevertKinderToPreschool(chanPoint,
+	outpoint *wire.OutPoint) error {
+
+	return i.ns.RevertKinderToPreschool(chanPoint, outpoint)
 }
 
 func (i *nurseryStoreInterceptor) GraduateKinder(height uint32, kid *kidOutput) error {

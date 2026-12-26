@@ -58,4 +58,9 @@ var (
 	// channel with a channel point that is already present in the
 	// database.
 	ErrChanAlreadyExists = fmt.Errorf("channel already exists")
+
+	// ErrRestoredShellConflict marks an existing channel or incomplete
+	// index that cannot be safely treated as an identical SCB retry.
+	// Returned collision errors wrap this and ErrChanAlreadyExists.
+	ErrRestoredShellConflict = fmt.Errorf("restored channel shell conflicts with existing state")
 )

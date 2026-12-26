@@ -1,3 +1,144 @@
+# Bitcoin Gold LND on private regtest
+
+## BTG contributor and upstream credit
+
+Edward Iskra ([MentalNomad](https://github.com/MentalNomad)) is the contributor of this Bitcoin Gold adaptation and source snapshot. GPT Astra performed substantial coding work on the BTG changes. The bulk of the code was forked from [Lightning Labs’ LND](https://github.com/lightningnetwork/lnd), whose authors retain credit for their work. Upstream copyright and licensing notices are retained; see [LICENSE](LICENSE). This snapshot was prepared on 2026-12-19 and is not an official upstream or Bitcoin Gold release.
+
+This branch integrates [LND v0.21.8-beta](https://github.com/lightningnetwork/lnd/releases/tag/v0.21.8-beta)
+(`59dd7908b33710b511c960d848ecb24c47916c3a`) with the BTG daemon at
+`bc4e9d004554dc2a71795dc9c5b7a1022f56b555`. It is an unsigned development
+candidate for disposable, Core-backed BTG regtest only. Use fresh directories
+and synthetic data. Keep existing wallets, backups and funds away from it.
+
+The candidate requires Bolt, SegWit v0 and static remote keys. It disables
+automatic bootstrapping, anchors, Taproot channels, zero-conf channels and
+remote signing.
+Earlier channel and mixed-node runs used separately pinned binaries. All
+Daybreak acceptance areas A1ΓÇôA9 remain open, including interrupted sweep
+publication and safe restart. Tagged publication stays disabled in the
+ordinary daemon.
+
+## Build and check the candidate
+
+Use Linux amd64 and Go 1.27.3. Arrange these **committed source exports**
+as siblings. The parent programme has separate Git repositories for each.
+
+| Directory | Source |
+| --- | --- |
+| `lnd/` | This review branch |
+| `chain/` | BTG chain `3fc01650b99de1ff05cfab23d104760f640e4750` |
+| `wallet/` | BTG wallet `77bddddab834a57425073e8f5ba190131aeb39b3` |
+
+The local replacements in [go.mod](go.mod) select the BTG chain, wallet,
+txauthor, wtxmgr and the in-tree SQL journal. The wallet export still needs
+the 0.16-line sync and rejection changes from `245ce39ba343` and wtxmgr
+block identity checks from `a4ace3b44809`. The module versions listed in
+`require` alone cannot supply those changes. Recheck the integrated tuple
+after the Go coordinator updates the replacements.
+
+Start in `lnd/` with an empty private home, a verified module cache matching
+[go.sum](go.sum) and only loopback available. Use a new output directory.
+If your cache is empty, populate it first from the Go proxy with checksum
+verification enabled. The offline commands below cannot acquire missing
+modules.
+
+```sh
+export GOTOOLCHAIN=local GOENV=off GOWORK=off CGO_ENABLED=0
+export GOPROXY=off GOSUMDB=off
+go mod verify
+export GOFLAGS="-mod=readonly -trimpath -buildvcs=false -p=4"
+tags=signrpc,walletrpc,chainrpc,invoicesrpc,routerrpc
+go build -tags="$tags" -o ../bin/ ./cmd/lnd ./cmd/lncli
+../bin/lnd --version
+../bin/lncli --version
+go test -tags="$tags" -count=1 -timeout=20m -parallel=4 \
+  ./sweep ./contractcourt ./coldinspect
+checks='BTG|ForkID|SigningContext|BitcoinDigest|ChannelReadyBorkedChannel'
+checks="$checks|RemoteNextRevocationOptional|PendingLocalEdge|ReincludedFunding"
+checks="$checks|PendingChannelReestablishOnReconnect|ValidatePeerAlias"
+checks="$checks|EdgeInfoFeatureRoundTrip|EdgePolicyOpaqueDataRoundTrip|LogUpdates"
+checks="$checks|ReceiveRevocation|UnsignedAckedUpdates|ClampMaxCommitFeeRateAnchors"
+go test -tags="$tags" -count=1 -timeout=20m -parallel=4 -run "$checks" \
+  . ./cmd/commands ./input ./lnwallet ./lnwallet/btcwallet ./lnwallet/chanvalidate \
+  ./channeldb ./funding ./peer ./graph ./graph/db
+go test -tags=dev -count=1 -timeout=10m -parallel=4 \
+  -run 'BTGFunding|ProcessRemoteAddsSparseAckFilterPreservesIndex|ForwardPacketsLinkQuitAfterCircuitCommit' \
+  ./htlcswitch
+go test -tags="$tags" -count=1 -timeout=10m -parallel=4 \
+  -run '^Test(FeeUpdateRejectBelowFloor|ReceiveNewCommitmentSigningContext|HTLCValidationRejectsBitcoinDigest|RestoredBTGChannelContext)$' \
+  ./lnwallet
+```
+
+## Check startup without a wallet
+
+Use a private network namespace with only loopback up. Put the two binaries
+and the programme's wallet-disabled BTG Core 0.21.3 `bgoldd` on `PATH`.
+Run the following steps in the same fresh Bash subshell. Wait for Core to
+finish loading before starting LND. The `bitcoin` and `bitcoind` flag names
+are inherited from LND.
+Always specify `--network=regtest` on `lncli`.
+
+```sh
+umask 077
+HOME=$(mktemp -d) || exit 1
+export HOME
+mkdir "$HOME/core" "$HOME/node"
+bgoldd -regtest -server -datadir="$HOME/core" -listen=0 -connect=0 \
+  -dnsseed=0 -discover=0 -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -rpcport=18443 \
+  >"$HOME/core.log" 2>&1 &
+corepid=$!
+```
+
+Once Core logs `Done loading` and creates its regtest cookie, run the following.
+
+```sh
+lnd --lnddir="$HOME/node" --bitcoin.regtest --bitcoin.node=bitcoind \
+  --bitcoind.rpchost=127.0.0.1:18443 --bitcoind.rpccookie="$HOME/core/regtest/.cookie" \
+  --bitcoind.rpcpolling --rpclisten=127.0.0.1:10009 --norest --nolisten \
+  --nobootstrap --protocol.no-anchors --protocol.no-script-enforced-lease \
+  --protocol.no-any-segwit >"$HOME/lnd.log" 2>&1 &
+lndpid=$!
+```
+
+After gRPC starts, run the query below. If it returns `WAITING_TO_START`,
+repeat the query until the database has opened and the state is
+`NON_EXISTING`. This checks the pre-wallet RPC path only. It leaves chain
+sync, funding, signatures, channel settlement and recovery untested.
+
+```sh
+lncli --network=regtest --lnddir="$HOME/node" --rpcserver=127.0.0.1:10009 state
+```
+
+Stop both processes. An interrupt while LND is waiting for wallet creation
+returns [a shutdown error](config_builder.go), so [the CLI entry point](cmd/lnd/main.go)
+exits with status 1. Check the shutdown log as well as the codes. An earlier
+failure can also exit with status 1.
+
+```sh
+kill -INT "$lndpid"
+lnd_rc=0
+wait "$lndpid" || lnd_rc=$?
+kill -TERM "$corepid"
+core_rc=0
+wait "$corepid" || core_rc=$?
+echo "LND exit $lnd_rc, Core exit $core_rc"
+test "$core_rc" -eq 0
+test "$lnd_rc" -eq 1
+grep -q 'Waiting for wallet encryption password' "$HOME/lnd.log"
+grep -q 'Shutdown complete' "$HOME/lnd.log"
+tail -n 1 "$HOME/lnd.log" | grep -q 'shutting down$'
+test ! -e "$HOME/core/regtest/.cookie"
+test -z "$(find "$HOME/node" -name wallet.db -print -quit)"
+```
+
+## Upstream Bitcoin documentation
+
+The original LND README follows for reference. Its network, installation,
+backend, BOLT and mainnet statements describe upstream Bitcoin LND.
+Use the BTG instructions above for this checkout.
+
+---
+
 ## Lightning Network Daemon
 
 [![Release build](https://github.com/lightningnetwork/lnd/actions/workflows/release.yaml/badge.svg)](https://github.com/lightningnetwork/lnd/actions/workflows/release.yaml)
@@ -99,3 +240,7 @@ preferably encrypted using our designated PGP key
 ## Further reading
 * [Step-by-step send payment guide with docker](https://github.com/lightningnetwork/lnd/tree/master/docker)
 * [Contribution guide](https://github.com/lightningnetwork/lnd/blob/master/docs/code_contribution_guidelines.md)
+
+## Backup scope
+
+Code snapshot of reviewed revision 47252148bb4bcc9648301882111b21cbaae6e6c6. This export deliberately omits workflow definitions, internal review records, private deployment settings, runtime data and some synthetic secret-bearing fixtures. Original source lineage stays in the authoritative development checkout; this supplemental root commit is for reconstruction, not for merging as upstream history. Candidate qualification is not production readiness.

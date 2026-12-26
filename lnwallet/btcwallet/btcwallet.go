@@ -96,6 +96,10 @@ type BtcWallet struct {
 
 	netParams *chaincfg.Params
 
+	// signingContext snapshots the configured digest regime. It is not
+	// inferred from persisted descriptor hash types or mutable network state.
+	signingContext input.SigningContext
+
 	chainKeyScope waddrmgr.KeyScope
 
 	// accountMtx serialises the calls that add a named account, meaning
@@ -132,6 +136,13 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	// WalletUnlocker. So if we get a non-nil value from the config,
 	// we assume everything is in order.
 	var wallet = cfg.Wallet
+	if wallet != nil {
+		if err := validateSigningContextParams(
+			cfg.NetParams, wallet.ChainParams(),
+		); err != nil {
+			return nil, err
+		}
+	}
 	if wallet == nil {
 		// No ready wallet was passed, so try to open an existing one.
 		var pubPass []byte
@@ -172,15 +183,21 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 			}
 		}
 	}
+	if err := validateSigningContextParams(
+		cfg.NetParams, wallet.ChainParams(),
+	); err != nil {
+		return nil, err
+	}
 
 	finalWallet := &BtcWallet{
-		cfg:           &cfg,
-		wallet:        wallet,
-		db:            wallet.Database(),
-		chain:         cfg.ChainSource,
-		netParams:     cfg.NetParams,
-		chainKeyScope: chainKeyScope,
-		blockCache:    blockCache,
+		cfg:            &cfg,
+		wallet:         wallet,
+		db:             wallet.Database(),
+		chain:          cfg.ChainSource,
+		netParams:      cfg.NetParams,
+		signingContext: input.NewSigningContext(cfg.NetParams),
+		chainKeyScope:  chainKeyScope,
+		blockCache:     blockCache,
 	}
 
 	finalWallet.MusigSessionManager = input.NewMusigSessionManager(
@@ -188,6 +205,19 @@ func New(cfg Config, blockCache *blockcache.BlockCache) (*BtcWallet, error) {
 	)
 
 	return finalWallet, nil
+}
+
+// validateSigningContextParams prevents candidate LND policy from delegating
+// to a btcwallet configured for generic Bitcoin digest rules, or vice versa.
+// The BTG activation marker is the explicit signing-regime discriminator.
+func validateSigningContextParams(configured, wallet *chaincfg.Params) error {
+	configuredBTG := input.NewSigningContext(configured).IsBTG()
+	walletBTG := input.NewSigningContext(wallet).IsBTG()
+	if configuredBTG != walletBTG {
+		return fmt.Errorf("configured chain and btcwallet signing " +
+			"contexts do not match")
+	}
+	return nil
 }
 
 // loaderCfg holds optional wallet loader configuration.
@@ -1054,19 +1084,74 @@ func (b *BtcWallet) SendOutputs(inputs fn.Set[wire.OutPoint],
 	if minConfs < 0 {
 		return nil, lnwallet.ErrInvalidMinconf
 	}
-
-	// Use selected UTXOs if specified, otherwise default selection.
-	if len(inputs) != 0 {
-		return b.wallet.SendOutputsWithInput(
-			outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-			strategy, label, inputs.ToSlice(),
-		)
+	if err := lnwallet.ValidateBTGCandidateRecipientOutputs(
+		b.netParams, outputs,
+	); err != nil {
+		return nil, err
+	}
+	for _, output := range outputs {
+		if err := txrules.CheckOutput(
+			output, txrules.DefaultRelayFeePerKb,
+		); err != nil {
+			return nil, err
+		}
 	}
 
-	return b.wallet.SendOutputs(
-		outputs, nil, defaultAccount, minConfs, feeSatPerKB,
-		strategy, label,
+	options := []base.TxCreateOption{
+		base.WithCustomSelectUtxos(inputs.ToSlice()),
+	}
+	if isBTGCandidateParams(b.netParams) {
+		// Keep both native and nested SegWit-v0 deposits spendable while
+		// filtering Taproot UTXOs, and pin change to BIP84 because upstream
+		// defaults an unspecified change scope to BIP86.
+		v0Scope := waddrmgr.KeyScopeBIP0084
+		options = append(options,
+			base.WithCustomChangeScope(&v0Scope),
+			base.WithUtxoFilter(func(utxo wtxmgr.Credit) bool {
+				return isCandidateSegwitV0Input(utxo.PkScript)
+			}),
+		)
+	}
+	createdTx, err := b.wallet.CreateSimpleTx(
+		nil, defaultAccount, outputs, minConfs, feeSatPerKB,
+		strategy, false, options...,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if b.isWatchOnlyWallet() {
+		return createdTx.Tx, base.ErrTxUnsigned
+	}
+	if err := b.PublishTransaction(createdTx.Tx, label); err != nil {
+		return nil, err
+	}
+
+	return createdTx.Tx, nil
+}
+
+// isCandidateSegwitV0Input allows wallet-owned native/nested v0 witness
+// outputs for spending. The address manager has already restricted candidates
+// to wallet accounts; P2SH therefore denotes the wallet's nested v0 scope.
+func isCandidateSegwitV0Input(pkScript []byte) bool {
+	if txscript.IsPayToWitnessPubKeyHash(pkScript) ||
+		txscript.IsPayToWitnessScriptHash(pkScript) {
+
+		return true
+	}
+
+	return txscript.IsPayToScriptHash(pkScript)
+}
+
+func isBTGCandidateParams(params *chaincfg.Params) bool {
+	return params != nil && params.BTGActivationHeight != nil
+}
+
+func (b *BtcWallet) isWatchOnlyWallet() bool {
+	// Fail closed if a wallet implementation cannot expose manager state.
+	// The production implementation and the btcwallet interface provide this
+	// accessor, which is also the source used by Start.
+	manager := b.wallet.AddrManager()
+	return manager == nil || manager.WatchOnly()
 }
 
 // CreateSimpleTx creates a Bitcoin transaction paying to the specified
@@ -1100,6 +1185,11 @@ func (b *BtcWallet) CreateSimpleTx(inputs fn.Set[wire.OutPoint],
 	if minConfs < 0 {
 		return nil, lnwallet.ErrInvalidMinconf
 	}
+	if err := lnwallet.ValidateBTGCandidateRecipientOutputs(
+		b.netParams, outputs,
+	); err != nil {
+		return nil, err
+	}
 
 	for _, output := range outputs {
 		// When checking an output for things like dusty-ness, we'll
@@ -1115,12 +1205,25 @@ func (b *BtcWallet) CreateSimpleTx(inputs fn.Set[wire.OutPoint],
 		}
 	}
 
-	// Add the optional inputs to the transaction.
-	optFunc := base.WithCustomSelectUtxos(inputs.ToSlice())
+	// Always honor explicit input selection. Under the BTG candidate, restrict
+	// input selection to SegWit-v0 and pin change to BIP84; Bitcoin retains
+	// btcwallet's ordinary scope and coin-selection defaults.
+	options := []base.TxCreateOption{
+		base.WithCustomSelectUtxos(inputs.ToSlice()),
+	}
+	if isBTGCandidateParams(b.netParams) {
+		v0Scope := waddrmgr.KeyScopeBIP0084
+		options = append(options,
+			base.WithCustomChangeScope(&v0Scope),
+			base.WithUtxoFilter(func(utxo wtxmgr.Credit) bool {
+				return isCandidateSegwitV0Input(utxo.PkScript)
+			}),
+		)
+	}
 
 	return b.wallet.CreateSimpleTx(
 		nil, defaultAccount, outputs, minConfs, feeSatPerKB,
-		strategy, dryRun, []base.TxCreateOption{optFunc}...,
+		strategy, dryRun, options...,
 	)
 }
 
@@ -1199,8 +1302,8 @@ func (b *BtcWallet) ReleaseOutput(id wtxmgr.LockID, op wire.OutPoint) error {
 	return b.wallet.ReleaseOutput(id, op)
 }
 
-// ListUnspentWitness returns all unspent outputs which are version 0 witness
-// programs. The 'minConfs' and 'maxConfs' parameters indicate the minimum
+// ListUnspentWitness returns wallet outputs recognized as witness addresses
+// under the active chain policy. The 'minConfs' and 'maxConfs' parameters indicate the minimum
 // and maximum number of confirmations an output needs in order to be returned
 // by this method. Passing -1 as 'minConfs' indicates that even unconfirmed
 // outputs should be returned. Using MaxInt32 as 'maxConfs' implies returning
@@ -1231,17 +1334,9 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 			return nil, err
 		}
 
-		addressType := lnwallet.UnknownAddressType
-		if txscript.IsPayToWitnessPubKeyHash(pkScript) {
-			addressType = lnwallet.WitnessPubKey
-		} else if txscript.IsPayToScriptHash(pkScript) {
-			// TODO(roasbeef): This assumes all p2sh outputs returned by the
-			// wallet are nested p2pkh. We can't check the redeem script because
-			// the btcwallet service does not include it.
-			addressType = lnwallet.NestedWitnessPubKey
-		} else if txscript.IsPayToTaproot(pkScript) {
-			addressType = lnwallet.TaprootPubkey
-		}
+		addressType := candidateWitnessAddressType(
+			pkScript, isBTGCandidateParams(b.netParams),
+		)
 
 		if addressType == lnwallet.WitnessPubKey ||
 			addressType == lnwallet.NestedWitnessPubKey ||
@@ -1275,6 +1370,30 @@ func (b *BtcWallet) ListUnspentWitness(minConfs, maxConfs int32,
 	}
 
 	return witnessOutputs, nil
+}
+
+func candidateWitnessAddressType(pkScript []byte,
+	btgCandidate bool) lnwallet.AddressType {
+
+	switch {
+	case txscript.IsPayToWitnessPubKeyHash(pkScript):
+		return lnwallet.WitnessPubKey
+	case txscript.IsPayToScriptHash(pkScript):
+		// btcwallet does not include the redeem script in ListUnspent, so
+		// the existing address manager scope is relied on to make these the
+		// wallet's nested SegWit-v0 outputs.
+		return lnwallet.NestedWitnessPubKey
+	case txscript.IsPayToTaproot(pkScript):
+		if btgCandidate {
+			return lnwallet.UnknownAddressType
+		}
+
+		return lnwallet.TaprootPubkey
+	default:
+		// In particular, Taproot outputs are not passed to funding, sendall
+		// or sweep coin-selection consumers.
+		return lnwallet.UnknownAddressType
+	}
 }
 
 // mapRpcclientError maps an error from the `btcwallet/chain` package to

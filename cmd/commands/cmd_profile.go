@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/urfave/cli"
 	"gopkg.in/macaroon.v2"
@@ -15,10 +16,10 @@ import (
 var (
 	// defaultLncliDir is the default directory to store the profile file
 	// in. This defaults to:
-	//   C:\Users\<username>\AppData\Local\Lncli\ on Windows
-	//   ~/.lncli/ on Linux
-	//   ~/Library/Application Support/Lncli/ on MacOS
-	defaultLncliDir = btcutil.AppDataDir("lncli", false)
+	//   C:\Users\<username>\AppData\Local\Btg-lncli\ on Windows
+	//   ~/.btg-lncli/ on Linux
+	//   ~/Library/Application Support/Btg-lncli/ on MacOS
+	defaultLncliDir = btcutil.AppDataDir("btg-lncli", false)
 
 	// defaultProfileFile is the full, absolute path of the profile file.
 	defaultProfileFile = path.Join(defaultLncliDir, "profiles.json")
@@ -46,9 +47,9 @@ var profileSubCommand = cli.Command{
 
 	The profiles are stored in a file called profiles.json in the user's
 	home directory, for example:
-		C:\Users\<username>\AppData\Local\Lncli\profiles.json on Windows
-		~/.lncli/profiles.json on Linux
-		~/Library/Application Support/Lncli/profiles.json on MacOS
+		C:\Users\<username>\AppData\Local\Btg-lncli\profiles.json on Windows
+		~/.btg-lncli/profiles.json on Linux
+		~/Library/Application Support/Btg-lncli/profiles.json on MacOS
 	`,
 	Subcommands: []cli.Command{
 		profileListCommand,
@@ -422,7 +423,11 @@ func profileAddMacaroon(ctx *cli.Context) error {
 
 	// Now load and possibly encrypt the macaroon file.
 	macPath := lncfg.CleanAndExpandPath(ctx.GlobalString("macaroonpath"))
-	macBytes, err := os.ReadFile(macPath)
+	if lnd.IsBitcoinAppDataPath(macPath) {
+		return fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"credentials cannot be imported by lncli")
+	}
+	macBytes, err := readPrivateCredentialFile(macPath)
 	if err != nil {
 		return fmt.Errorf("unable to read macaroon path: %w", err)
 	}

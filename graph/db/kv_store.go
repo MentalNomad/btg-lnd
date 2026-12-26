@@ -154,6 +154,10 @@ var (
 	// that no longer exists.
 	pruneLogBucket = []byte("prune-log")
 
+	// pendingLocalEdgeBucket is outside the graph edge bucket so a graph
+	// disconnect can atomically retain local v1 data before deleting it.
+	pendingLocalEdgeBucket = []byte("pending-local-edges")
+
 	// closedScidBucket is a top-level bucket that stores scids for
 	// channels that we know to be closed. This is used so that we don't
 	// need to perform expensive validation checks if we receive a channel
@@ -1786,7 +1790,8 @@ func (c *KVStore) pruneGraphNodes(nodes kvdb.RwBucket,
 // Channels that were removed from the graph resulting from the
 // disconnected block are returned.
 func (c *KVStore) DisconnectBlockAtHeight(_ context.Context,
-	height uint32) ([]*models.ChannelEdgeInfo, error) {
+	height uint32, localNode ...route.Vertex) (
+	[]*models.ChannelEdgeInfo, error) {
 
 	// Every channel having a ShortChannelID starting at 'height'
 	// will no longer be confirmed.
@@ -1829,6 +1834,19 @@ func (c *KVStore) DisconnectBlockAtHeight(_ context.Context,
 		if err != nil {
 			return err
 		}
+		metaBucket, err := tx.CreateTopLevelBucket(graphMetaBucket)
+		if err != nil {
+			return err
+		}
+		var pendingBucket kvdb.RwBucket
+		if len(localNode) != 0 {
+			pendingBucket, err = metaBucket.CreateBucketIfNotExists(
+				pendingLocalEdgeBucket,
+			)
+			if err != nil {
+				return err
+			}
+		}
 
 		// Scan from chanIDStart to chanIDEnd, deleting every
 		// found edge.
@@ -1846,6 +1864,55 @@ func (c *KVStore) DisconnectBlockAtHeight(_ context.Context,
 		}
 
 		for _, k := range keys {
+			if pendingBucket != nil {
+				info, err := fetchChanEdgeInfo(edgeIndex, k)
+				if err != nil {
+					return err
+				}
+				if info.NodeKey1Bytes == localNode[0] ||
+					info.NodeKey2Bytes == localNode[0] {
+
+					first, err := fetchChanEdgePolicy(
+						edges, k, info.NodeKey1Bytes[:],
+					)
+					if err != nil {
+						return err
+					}
+					second, err := fetchChanEdgePolicy(
+						edges, k, info.NodeKey2Bytes[:],
+					)
+					if err != nil {
+						return err
+					}
+					pending := &PendingLocalEdge{
+						Info: info,
+						Policies: [2]*models.ChannelEdgePolicy{
+							first, second,
+						},
+					}
+					previous := pendingBucket.Get(k)
+					if previous != nil {
+						older, err := decodePendingLocalEdge(
+							previous,
+						)
+						if err != nil {
+							return err
+						}
+						pending = mergePendingLocalEdge(
+							older, pending,
+						)
+					}
+					encoded, err := encodePendingLocalEdge(
+						pending,
+					)
+					if err != nil {
+						return err
+					}
+					if err := pendingBucket.Put(k, encoded); err != nil {
+						return err
+					}
+				}
+			}
 			result := c.delChannelEdgeUnsafe(
 				edges, edgeIndex, chanIndex, zombieIndex,
 				k, false, false,
@@ -1861,11 +1928,6 @@ func (c *KVStore) DisconnectBlockAtHeight(_ context.Context,
 
 		// Delete all the entries in the prune log having a height
 		// greater or equal to the block disconnected.
-		metaBucket, err := tx.CreateTopLevelBucket(graphMetaBucket)
-		if err != nil {
-			return err
-		}
-
 		pruneBucket, err := metaBucket.CreateBucketIfNotExists(
 			pruneLogBucket,
 		)
@@ -1908,6 +1970,56 @@ func (c *KVStore) DisconnectBlockAtHeight(_ context.Context,
 	}
 
 	return removedChans, nil
+}
+
+// FetchPendingLocalEdges reads the graph's durable local reorg journal.
+func (c *KVStore) FetchPendingLocalEdges(_ context.Context) (
+	[]*PendingLocalEdge, error) {
+
+	var pending []*PendingLocalEdge
+	err := kvdb.View(c.db, func(tx kvdb.RTx) error {
+		meta := tx.ReadBucket(graphMetaBucket)
+		if meta == nil {
+			return nil
+		}
+		bucket := meta.NestedReadBucket(pendingLocalEdgeBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.ForEach(func(key, value []byte) error {
+			edge, err := decodePendingLocalEdge(value)
+			if err != nil {
+				return err
+			}
+			if len(key) != 8 || byteOrder.Uint64(key) !=
+				edge.Info.ChannelID {
+
+				return fmt.Errorf("pending local edge key mismatch")
+			}
+			pending = append(pending, edge)
+			return nil
+		})
+	}, func() { pending = nil })
+	return pending, err
+}
+
+// DeletePendingLocalEdge clears a recovery record after complete restoration.
+func (c *KVStore) DeletePendingLocalEdge(_ context.Context,
+	chanID uint64) error {
+
+	var key [8]byte
+	byteOrder.PutUint64(key[:], chanID)
+	return kvdb.Update(c.db, func(tx kvdb.RwTx) error {
+		meta := tx.ReadWriteBucket(graphMetaBucket)
+		if meta == nil {
+			return nil
+		}
+		bucket := meta.NestedReadWriteBucket(pendingLocalEdgeBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.Delete(key[:])
+	}, func() {})
 }
 
 // PruneTip returns the block height and hash of the latest block that has been
@@ -4957,48 +5069,68 @@ func deserializeLightningNode(r io.Reader) (*models.Node, error) {
 func putChanEdgeInfo(edgeIndex kvdb.RwBucket,
 	edgeInfo *models.ChannelEdgeInfo, chanID [8]byte) error {
 
+	encoded, err := serializeChanEdgeInfo(edgeInfo, chanID)
+	if err != nil {
+		return err
+	}
+
+	return edgeIndex.Put(chanID[:], encoded)
+}
+
+func serializeChanEdgeInfo(edgeInfo *models.ChannelEdgeInfo,
+	chanID [8]byte) ([]byte, error) {
+
+	return serializeChanEdgeInfoWithOpaqueLimit(
+		edgeInfo, chanID, MaxAllowedExtraOpaqueBytes,
+	)
+}
+
+func serializeChanEdgeInfoWithOpaqueLimit(
+	edgeInfo *models.ChannelEdgeInfo, chanID [8]byte,
+	maxOpaqueBytes int) ([]byte, error) {
+
 	// We only support V1 channel edges in the KV store.
 	if edgeInfo.Version != lnwire.GossipVersion1 {
-		return fmt.Errorf("only V1 channel edges supported, got V%d",
+		return nil, fmt.Errorf("only V1 channel edges supported, got V%d",
 			edgeInfo.Version)
 	}
 
 	var b bytes.Buffer
 
 	if _, err := b.Write(edgeInfo.NodeKey1Bytes[:]); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := b.Write(edgeInfo.NodeKey2Bytes[:]); err != nil {
-		return err
+		return nil, err
 	}
 
 	btc1Key, err := edgeInfo.BitcoinKey1Bytes.UnwrapOrErr(
 		fmt.Errorf("edge missing bitcoin key 1"),
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	btc2Key, err := edgeInfo.BitcoinKey2Bytes.UnwrapOrErr(
 		fmt.Errorf("edge missing bitcoin key 2"),
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if _, err := b.Write(btc1Key[:]); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := b.Write(btc2Key[:]); err != nil {
-		return err
+		return nil, err
 	}
 
 	var featureBuf bytes.Buffer
 	if err := edgeInfo.Features.Encode(&featureBuf); err != nil {
-		return fmt.Errorf("unable to encode features: %w", err)
+		return nil, fmt.Errorf("unable to encode features: %w", err)
 	}
 
 	if err := wire.WriteVarBytes(&b, 0, featureBuf.Bytes()); err != nil {
-		return err
+		return nil, err
 	}
 
 	authProof := edgeInfo.AuthProof
@@ -5011,41 +5143,41 @@ func putChanEdgeInfo(edgeIndex kvdb.RwBucket,
 	}
 
 	if err := wire.WriteVarBytes(&b, 0, nodeSig1); err != nil {
-		return err
+		return nil, err
 	}
 	if err := wire.WriteVarBytes(&b, 0, nodeSig2); err != nil {
-		return err
+		return nil, err
 	}
 	if err := wire.WriteVarBytes(&b, 0, bitcoinSig1); err != nil {
-		return err
+		return nil, err
 	}
 	if err := wire.WriteVarBytes(&b, 0, bitcoinSig2); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := WriteOutpoint(&b, &edgeInfo.ChannelPoint); err != nil {
-		return err
+		return nil, err
 	}
 	err = binary.Write(&b, byteOrder, uint64(edgeInfo.Capacity))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := b.Write(chanID[:]); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := b.Write(edgeInfo.ChainHash[:]); err != nil {
-		return err
+		return nil, err
 	}
 
-	if len(edgeInfo.ExtraOpaqueData) > MaxAllowedExtraOpaqueBytes {
-		return ErrTooManyExtraOpaqueBytes(len(edgeInfo.ExtraOpaqueData))
+	if len(edgeInfo.ExtraOpaqueData) > maxOpaqueBytes {
+		return nil, ErrTooManyExtraOpaqueBytes(len(edgeInfo.ExtraOpaqueData))
 	}
 	err = wire.WriteVarBytes(&b, 0, edgeInfo.ExtraOpaqueData)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return edgeIndex.Put(chanID[:], b.Bytes())
+	return b.Bytes(), nil
 }
 
 func fetchChanEdgeInfo(edgeIndex kvdb.RBucket,
@@ -5134,6 +5266,13 @@ func deserializeChanEdgeFeatures(featureBytes []byte) (*lnwire.FeatureVector,
 }
 
 func deserializeChanEdgeInfo(r io.Reader) (*models.ChannelEdgeInfo, error) {
+	return deserializeChanEdgeInfoWithOpaqueLimit(
+		r, MaxAllowedExtraOpaqueBytes,
+	)
+}
+
+func deserializeChanEdgeInfoWithOpaqueLimit(r io.Reader,
+	maxOpaqueBytes uint32) (*models.ChannelEdgeInfo, error) {
 	var (
 		err      error
 		edgeInfo models.ChannelEdgeInfo
@@ -5231,7 +5370,7 @@ func deserializeChanEdgeInfo(r io.Reader) (*models.ChannelEdgeInfo, error) {
 	// We'll try and see if there are any opaque bytes left, if not, then
 	// we'll ignore the EOF error and return the edge as is.
 	edgeInfo.ExtraOpaqueData, err = wire.ReadVarBytes(
-		r, 0, MaxAllowedExtraOpaqueBytes, "blob",
+		r, 0, maxOpaqueBytes, "blob",
 	)
 	switch {
 	case errors.Is(err, io.ErrUnexpectedEOF):
@@ -5447,6 +5586,14 @@ func fetchChanEdgePolicies(edgeIndex kvdb.RBucket, edges kvdb.RBucket,
 func serializeChanEdgePolicy(w io.Writer, edge *models.ChannelEdgePolicy,
 	to []byte) error {
 
+	return serializeChanEdgePolicyWithOpaqueLimit(
+		w, edge, to, MaxAllowedExtraOpaqueBytes,
+	)
+}
+
+func serializeChanEdgePolicyWithOpaqueLimit(w io.Writer,
+	edge *models.ChannelEdgePolicy, to []byte, maxOpaqueBytes int) error {
+
 	if edge.Version != lnwire.GossipVersion1 {
 		return ErrVersionNotSupportedForKVDB
 	}
@@ -5506,7 +5653,7 @@ func serializeChanEdgePolicy(w io.Writer, edge *models.ChannelEdgePolicy,
 		}
 	}
 
-	if len(edge.ExtraOpaqueData) > MaxAllowedExtraOpaqueBytes {
+	if len(edge.ExtraOpaqueData) > maxOpaqueBytes {
 		return ErrTooManyExtraOpaqueBytes(len(edge.ExtraOpaqueData))
 	}
 	if _, err := opaqueBuf.Write(edge.ExtraOpaqueData); err != nil {
@@ -5521,11 +5668,20 @@ func serializeChanEdgePolicy(w io.Writer, edge *models.ChannelEdgePolicy,
 }
 
 func deserializeChanEdgePolicy(r io.Reader) (*models.ChannelEdgePolicy, error) {
+	return deserializeChanEdgePolicyWithOpaqueLimit(
+		r, maxPolicyOpaqueBytes,
+	)
+}
+
+func deserializeChanEdgePolicyWithOpaqueLimit(r io.Reader,
+	maxOpaqueBytes uint32) (*models.ChannelEdgePolicy, error) {
 	// Deserialize the policy. Note that in case an optional field is not
 	// found or if the edge has invalid TLV data, then both an error and a
 	// populated policy object are returned so that the caller can decide
 	// if it still wants to use the edge or not.
-	edge, err := deserializeChanEdgePolicyRaw(r)
+	edge, err := deserializeChanEdgePolicyRawWithOpaqueLimit(
+		r, maxOpaqueBytes,
+	)
 	if err != nil &&
 		!errors.Is(err, ErrEdgePolicyOptionalFieldNotFound) &&
 		!errors.Is(err, ErrParsingExtraTLVBytes) {
@@ -5538,6 +5694,14 @@ func deserializeChanEdgePolicy(r io.Reader) (*models.ChannelEdgePolicy, error) {
 
 func deserializeChanEdgePolicyRaw(r io.Reader) (*models.ChannelEdgePolicy,
 	error) {
+
+	return deserializeChanEdgePolicyRawWithOpaqueLimit(
+		r, maxPolicyOpaqueBytes,
+	)
+}
+
+func deserializeChanEdgePolicyRawWithOpaqueLimit(r io.Reader,
+	maxOpaqueBytes uint32) (*models.ChannelEdgePolicy, error) {
 
 	edge := &models.ChannelEdgePolicy{
 		Version: lnwire.GossipVersion1,
@@ -5593,7 +5757,7 @@ func deserializeChanEdgePolicyRaw(r io.Reader) (*models.ChannelEdgePolicy,
 	// We'll try and see if there are any opaque bytes left, if not, then
 	// we'll ignore the EOF error and return the edge as is.
 	edge.ExtraOpaqueData, err = wire.ReadVarBytes(
-		r, 0, maxPolicyOpaqueBytes, "blob",
+		r, 0, maxOpaqueBytes, "blob",
 	)
 	switch {
 	case errors.Is(err, io.ErrUnexpectedEOF):

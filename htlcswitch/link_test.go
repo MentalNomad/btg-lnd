@@ -2269,6 +2269,10 @@ func newSingleLinkTestHarness(t *testing.T, chanAmt,
 	}()
 
 	t.Cleanup(func() {
+		if chanLink, ok := aliceLink.(*channelLink); ok {
+			chanLink.cg.Quit()
+			<-doneChan
+		}
 		close(alicePeer.quit)
 	})
 

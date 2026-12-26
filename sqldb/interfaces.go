@@ -111,6 +111,7 @@ type BatchedQuerier interface {
 	// pass a BatchedQuerier implementation directly into objects that
 	// create a batched version of the normal methods they need.
 	sqlc.Querier
+	sqlc.PendingLocalEdgeQueries
 
 	// BeginTx creates a new database transaction given the set of
 	// transaction options.

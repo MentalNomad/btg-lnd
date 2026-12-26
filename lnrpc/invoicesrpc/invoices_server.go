@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
@@ -118,29 +117,21 @@ func New(cfg *Config) (*Server, lnrpc.MacaroonPerms, error) {
 	// Now that we know the full path of the invoices macaroon, we can
 	// check to see if we need to create it or not. If stateless_init is set
 	// then we don't write the macaroons.
-	if cfg.MacService != nil && !cfg.MacService.StatelessInit &&
-		!lnrpc.FileExists(macFilePath) {
-
-		log.Infof("Baking macaroons for invoices RPC Server at: %v",
-			macFilePath)
-
-		// At this point, we know that the invoices macaroon doesn't
-		// yet, exist, so we need to create it with the help of the
-		// main macaroon service.
-		invoicesMac, err := cfg.MacService.NewMacaroon(
-			context.Background(), macaroons.DefaultRootKeyID,
-			macaroonOps...,
-		)
+	if cfg.MacService != nil && !cfg.MacService.StatelessInit {
+		err := macaroons.EnsurePrivateFile(macFilePath,
+			func() ([]byte, error) {
+				log.Infof("Baking macaroons for invoices RPC Server at: %v",
+					macFilePath)
+				invoicesMac, err := cfg.MacService.NewMacaroon(
+					context.Background(), macaroons.DefaultRootKeyID,
+					macaroonOps...,
+				)
+				if err != nil {
+					return nil, err
+				}
+				return invoicesMac.M().MarshalBinary()
+			})
 		if err != nil {
-			return nil, nil, err
-		}
-		invoicesMacBytes, err := invoicesMac.M().MarshalBinary()
-		if err != nil {
-			return nil, nil, err
-		}
-		err = os.WriteFile(macFilePath, invoicesMacBytes, 0644)
-		if err != nil {
-			_ = os.Remove(macFilePath)
 			return nil, nil, err
 		}
 	}

@@ -51,10 +51,11 @@ func Recover(backups []Single, restorer ChannelRestorer,
 
 		err := restorer.RestoreChansFromSingles(backup)
 
-		// If a channel is already present in the channel DB, we can
-		// just continue. No reason to fail a whole set of multi backups
-		// for example. This allows resume of a restore in case another
-		// error happens.
+		// Keep the historical skip for a bare duplicate sentinel. A
+		// conflicting restored shell, active channel or incomplete index
+		// is wrapped with ErrRestoredShellConflict by the channel DB and
+		// must be reported rather than silently skipped. An identical
+		// restored shell retry succeeds and proceeds to watcher setup.
 		if err == channeldb.ErrChanAlreadyExists {
 			continue
 		}

@@ -236,6 +236,8 @@ type ChainEventSubscription struct {
 // chainWatcherConfig encapsulates all the necessary functions and interfaces
 // needed to watch and act on on-chain events for a particular channel.
 type chainWatcherConfig struct {
+	// signingContext selects the configured chain's explicit digest regime.
+	signingContext input.SigningContext
 	// chanState is a snapshot of the persistent state of the channel that
 	// we're watching. In the event of an on-chain event, we'll query the
 	// database to ensure that we act using the most up to date state.
@@ -1168,6 +1170,7 @@ func (c *chainWatcher) handlePossibleBreach(commitSpend *chainntnfs.SpendDetail,
 	retribution, err := lnwallet.NewBreachRetribution(
 		c.cfg.chanState, broadcastStateNum, spendHeight,
 		commitSpend.SpendingTx, c.cfg.auxLeafStore, c.cfg.auxResolver,
+		c.cfg.signingContext,
 	)
 
 	switch {
@@ -1583,6 +1586,7 @@ func (c *chainWatcher) dispatchLocalForceClose(
 		c.cfg.chanState, c.cfg.signer, commitSpend.SpendingTx,
 		uint32(commitSpend.SpendingHeight), stateNum,
 		c.cfg.auxLeafStore, c.cfg.auxResolver,
+		c.cfg.signingContext,
 	)
 	if err != nil {
 		return err
@@ -1689,6 +1693,7 @@ func (c *chainWatcher) dispatchRemoteForceClose(
 	uniClose, err := lnwallet.NewUnilateralCloseSummary(
 		c.cfg.chanState, c.cfg.signer, commitSpend, remoteCommit,
 		commitPoint, c.cfg.auxLeafStore, c.cfg.auxResolver,
+		c.cfg.signingContext,
 	)
 	if err != nil {
 		return err

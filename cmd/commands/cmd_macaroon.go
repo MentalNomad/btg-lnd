@@ -5,11 +5,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"unicode"
 
+	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -135,6 +135,10 @@ func bakeMacaroon(ctx *cli.Context) error {
 
 	if ctx.String("save_to") != "" {
 		savePath = lncfg.CleanAndExpandPath(ctx.String("save_to"))
+		if lnd.IsBitcoinAppDataPath(savePath) {
+			return fmt.Errorf("BTG candidate policy: Bitcoin application " +
+				"credential path cannot be written by lncli")
+		}
 	}
 
 	if ctx.IsSet("root_key_id") {
@@ -241,7 +245,7 @@ func bakeMacaroon(ctx *cli.Context) error {
 	// a file or write to the standard output using hex encoding.
 	switch {
 	case savePath != "":
-		err = os.WriteFile(savePath, macBytes, 0644)
+		err = writePrivateCredentialFile(savePath, macBytes)
 		if err != nil {
 			return err
 		}
@@ -399,9 +403,13 @@ func printMacaroon(ctx *cli.Context) error {
 	switch {
 	case ctx.IsSet("macaroon_file"):
 		macPath := lncfg.CleanAndExpandPath(ctx.String("macaroon_file"))
+		if lnd.IsBitcoinAppDataPath(macPath) {
+			return fmt.Errorf("BTG candidate policy: Bitcoin application " +
+				"credentials cannot be read by lncli")
+		}
 
 		// Load the specified macaroon file.
-		macBytes, err = os.ReadFile(macPath)
+		macBytes, err = readPrivateCredentialFile(macPath)
 		if err != nil {
 			return fmt.Errorf("unable to read macaroon path %v: %v",
 				macPath, err)
@@ -489,14 +497,19 @@ func constrainMacaroon(ctx *cli.Context) error {
 
 	sourceMacFile := lncfg.CleanAndExpandPath(args.First())
 	args = args.Tail()
+	destMacFile := lncfg.CleanAndExpandPath(args.First())
+	if lnd.IsBitcoinAppDataPath(sourceMacFile) ||
+		lnd.IsBitcoinAppDataPath(destMacFile) {
 
-	sourceMacBytes, err := os.ReadFile(sourceMacFile)
+		return fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"credential paths cannot be used by lncli")
+	}
+
+	sourceMacBytes, err := readPrivateCredentialFile(sourceMacFile)
 	if err != nil {
 		return fmt.Errorf("error trying to read source macaroon file "+
 			"%s: %v", sourceMacFile, err)
 	}
-
-	destMacFile := lncfg.CleanAndExpandPath(args.First())
 
 	// Now we should have gotten a valid macaroon. Unmarshal it so we can
 	// add first-party caveats (if necessary) to it.
@@ -520,7 +533,7 @@ func constrainMacaroon(ctx *cli.Context) error {
 	}
 
 	// Now we can output the result.
-	err = os.WriteFile(destMacFile, destMacBytes, 0644)
+	err = writePrivateCredentialFile(destMacFile, destMacBytes)
 	if err != nil {
 		return fmt.Errorf("error writing destination macaroon file "+
 			"%s: %v", destMacFile, err)

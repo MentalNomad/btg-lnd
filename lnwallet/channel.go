@@ -838,6 +838,9 @@ type LightningChannel struct {
 	// opts is the set of options that channel was initialized with.
 	opts *channelOpts
 
+	// signingContext selects the channel's explicit chain digest regime.
+	signingContext input.SigningContext
+
 	sync.RWMutex
 }
 
@@ -861,8 +864,11 @@ type AuxHtlcValidator interface {
 
 // channelOpts is the set of options used to create a new channel.
 type channelOpts struct {
-	localNonce  *musig2.Nonces
-	remoteNonce *musig2.Nonces
+	// signingContext is copied from the configured chain parameters. Its zero
+	// value preserves Bitcoin signing behavior for existing callers.
+	signingContext input.SigningContext
+	localNonce     *musig2.Nonces
+	remoteNonce    *musig2.Nonces
 
 	leafStore   fn.Option[AuxLeafStore]
 	auxSigner   fn.Option[AuxSigner]
@@ -881,6 +887,61 @@ type channelOpts struct {
 	// this in production will produce deterministic nonces, enabling
 	// private key extraction via nonce reuse.
 	customSigningRand fn.Option[io.Reader]
+}
+
+// WithSigningContext binds the channel to the explicitly configured chain
+// signing rules. The context is immutable and is not inferred from channel
+// identifiers or persisted descriptors.
+func WithSigningContext(context input.SigningContext) ChannelOpt {
+	return func(o *channelOpts) { o.signingContext = context }
+}
+
+func validateSignerSigningContext(signer input.Signer,
+	context input.SigningContext) error {
+	provider, ok := signer.(input.SigningContextProvider)
+	if ok && provider.SigningContext().IsBTG() != context.IsBTG() {
+		return fmt.Errorf("channel signing context does not match configured signer context")
+	}
+
+	return nil
+}
+
+func contextualHashType(context input.SigningContext,
+	hashType txscript.SigHashType) txscript.SigHashType {
+	if !context.IsBTG() {
+		return hashType
+	}
+	effective, err := context.EffectiveHashType(hashType)
+	if err != nil {
+		// A zero descriptor type is rejected by the candidate raw signer.
+		// Keep construction fail-closed without changing generic Bitcoin
+		// hash-type semantics.
+		return 0
+	}
+	return effective
+}
+
+func validateCandidateChannelType(context input.SigningContext,
+	chanType channeldb.ChannelType) error {
+	if !context.IsBTG() {
+		return nil
+	}
+	if chanType.IsTaproot() || chanType.HasAnchors() ||
+		chanType.HasLeaseExpiration() || !chanType.IsTweakless() {
+		return fmt.Errorf("BTG candidate channels require static-remote-key SegWit-v0 without anchors or leases")
+	}
+	return nil
+}
+
+// legacyRecoveryOnly permits reconstruction of an already irreconcilable
+// pre-static-remote-key channel so the existing DLP/on-chain recovery paths
+// can run. It does not admit a pending or ordinary active type-0 channel.
+// Other channel types still use the candidate's static-remote-key policy.
+func legacyRecoveryOnly(context input.SigningContext,
+	chanType channeldb.ChannelType, pending, restored, borked bool) bool {
+
+	return context.IsBTG() && chanType == channeldb.SingleFunderBit &&
+		!pending && (restored || borked)
 }
 
 // WithLocalMusigNonces is used to bind an existing verification/local nonce to
@@ -971,6 +1032,18 @@ func NewLightningChannel(signer input.Signer,
 	for _, optFunc := range chanOpts {
 		optFunc(opts)
 	}
+	if err := validateSignerSigningContext(signer, opts.signingContext); err != nil {
+		return nil, err
+	}
+	if err := validateCandidateChannelType(
+		opts.signingContext, state.ChanType,
+	); err != nil && !legacyRecoveryOnly(
+		opts.signingContext, state.ChanType, state.IsPending,
+		state.HasChanStatus(channeldb.ChanStatusRestored),
+		state.HasChanStatus(channeldb.ChanStatusBorked),
+	) {
+		return nil, err
+	}
 
 	localCommit := state.LocalCommitment
 	remoteCommit := state.RemoteCommitment
@@ -1003,14 +1076,15 @@ func NewLightningChannel(signer input.Signer,
 	}
 
 	lc := &LightningChannel{
-		Signer:        signer,
-		leafStore:     opts.leafStore,
-		auxSigner:     opts.auxSigner,
-		auxResolver:   opts.auxResolver,
-		sigPool:       sigPool,
-		currentHeight: localCommit.CommitHeight,
-		commitChains:  commitChains,
-		channelState:  state,
+		Signer:         signer,
+		leafStore:      opts.leafStore,
+		auxSigner:      opts.auxSigner,
+		auxResolver:    opts.auxResolver,
+		signingContext: opts.signingContext,
+		sigPool:        sigPool,
+		currentHeight:  localCommit.CommitHeight,
+		commitChains:   commitChains,
+		channelState:   state,
 		commitBuilder: NewCommitmentBuilder(
 			state, opts.leafStore,
 		),
@@ -1100,11 +1174,15 @@ func (lc *LightningChannel) createSignDesc() error {
 		PkScript: fundingPkScript,
 		Value:    int64(lc.channelState.Capacity),
 	}
+	hashType, err := lc.signingContext.EffectiveHashType(txscript.SigHashAll)
+	if err != nil {
+		return err
+	}
 	lc.signDesc = &input.SignDescriptor{
 		KeyDesc:       lc.channelState.LocalChanCfg.MultiSigKey,
 		WitnessScript: multiSigScript,
 		Output:        &lc.fundingOutput,
-		HashType:      txscript.SigHashAll,
+		HashType:      hashType,
 		InputIndex:    0,
 	}
 
@@ -2116,8 +2194,13 @@ type BreachRetribution struct {
 func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
 	breachHeight uint32, spendTx *wire.MsgTx,
 	leafStore fn.Option[AuxLeafStore],
-	auxResolver fn.Option[AuxContractResolver]) (*BreachRetribution,
+	auxResolver fn.Option[AuxContractResolver],
+	signingContexts ...input.SigningContext) (*BreachRetribution,
 	error) {
+	var signingContext input.SigningContext
+	if len(signingContexts) > 0 {
+		signingContext = signingContexts[0]
+	}
 
 	// Query the on-disk revocation log for the snapshot which was recorded
 	// at this particular state num. Based on whether a legacy revocation
@@ -2212,6 +2295,7 @@ func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
 		br, ourAmt, theirAmt, err = createBreachRetribution(
 			revokedLog, spendTx, chanState, keyRing,
 			commitmentSecret, leaseExpiry, auxResult.AuxLeaves,
+			signingContext,
 		)
 		if err != nil {
 			return nil, err
@@ -2226,7 +2310,7 @@ func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
 		// are confident that no legacy format is in use.
 		br, ourAmt, theirAmt, err = createBreachRetributionLegacy(
 			revokedLogLegacy, chanState, keyRing, commitmentSecret,
-			ourScript, theirScript, leaseExpiry,
+			ourScript, theirScript, leaseExpiry, signingContext,
 		)
 		if err != nil {
 			return nil, err
@@ -2257,7 +2341,8 @@ func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
 				PkScript: ourScript.PkScript(),
 				Value:    ourAmt,
 			},
-			HashType: sweepSigHash(chanState.ChanType),
+			HashType: contextualHashType(signingContext,
+				sweepSigHash(chanState.ChanType)),
 		}
 
 		// For taproot channels, we'll make sure to set the script path
@@ -2340,7 +2425,8 @@ func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
 				PkScript: theirScript.PkScript(),
 				Value:    theirAmt,
 			},
-			HashType: sweepSigHash(chanState.ChanType),
+			HashType: contextualHashType(signingContext,
+				sweepSigHash(chanState.ChanType)),
 		}
 
 		// For taproot channels, the remote output (the revoked output)
@@ -2417,7 +2503,12 @@ func createHtlcRetribution(chanState *channeldb.OpenChannel,
 	keyRing *CommitmentKeyRing, commitHash chainhash.Hash,
 	commitmentSecret *btcec.PrivateKey, leaseExpiry uint32,
 	htlc *channeldb.HTLCEntry,
-	auxLeaves fn.Option[CommitAuxLeaves]) (HtlcRetribution, error) {
+	auxLeaves fn.Option[CommitAuxLeaves],
+	signingContexts ...input.SigningContext) (HtlcRetribution, error) {
+	var signingContext input.SigningContext
+	if len(signingContexts) > 0 {
+		signingContext = signingContexts[0]
+	}
 
 	var emptyRetribution HtlcRetribution
 
@@ -2493,7 +2584,8 @@ func createHtlcRetribution(chanState *channeldb.OpenChannel,
 			PkScript: scriptInfo.PkScript(),
 			Value:    int64(htlc.Amt.Val.Int()),
 		},
-		HashType: sweepSigHash(chanState.ChanType),
+		HashType: contextualHashType(signingContext,
+			sweepSigHash(chanState.ChanType)),
 	}
 
 	// For taproot HTLC outputs, we need to set the sign method to key
@@ -2543,8 +2635,13 @@ func createBreachRetribution(revokedLog *channeldb.RevocationLog,
 	spendTx *wire.MsgTx, chanState *channeldb.OpenChannel,
 	keyRing *CommitmentKeyRing, commitmentSecret *btcec.PrivateKey,
 	leaseExpiry uint32,
-	auxLeaves fn.Option[CommitAuxLeaves]) (*BreachRetribution, int64, int64,
+	auxLeaves fn.Option[CommitAuxLeaves],
+	signingContexts ...input.SigningContext) (*BreachRetribution, int64, int64,
 	error) {
+	var signingContext input.SigningContext
+	if len(signingContexts) > 0 {
+		signingContext = signingContexts[0]
+	}
 
 	commitHash := revokedLog.CommitTxHash
 
@@ -2554,6 +2651,7 @@ func createBreachRetribution(revokedLog *channeldb.RevocationLog,
 		hr, err := createHtlcRetribution(
 			chanState, keyRing, commitHash.Val,
 			commitmentSecret, leaseExpiry, htlc, auxLeaves,
+			signingContext,
 		)
 		if err != nil {
 			return nil, 0, 0, err
@@ -2660,7 +2758,12 @@ func createBreachRetributionLegacy(revokedLog *channeldb.ChannelCommitment,
 	chanState *channeldb.OpenChannel, keyRing *CommitmentKeyRing,
 	commitmentSecret *btcec.PrivateKey,
 	ourScript, theirScript input.ScriptDescriptor,
-	leaseExpiry uint32) (*BreachRetribution, int64, int64, error) {
+	leaseExpiry uint32,
+	signingContexts ...input.SigningContext) (*BreachRetribution, int64, int64, error) {
+	var signingContext input.SigningContext
+	if len(signingContexts) > 0 {
+		signingContext = signingContexts[0]
+	}
 
 	commitHash := revokedLog.CommitTx.TxHash()
 	ourOutpoint := wire.OutPoint{
@@ -2726,6 +2829,7 @@ func createBreachRetributionLegacy(revokedLog *channeldb.ChannelCommitment,
 			chanState, keyRing, commitHash,
 			commitmentSecret, leaseExpiry, entry,
 			fn.None[CommitAuxLeaves](),
+			signingContext,
 		)
 		if err != nil {
 			return nil, 0, 0, err
@@ -3376,6 +3480,7 @@ func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
 func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 	chanState *channeldb.OpenChannel, leaseExpiry uint32,
 	remoteCommitView *commitment,
+	signingContext input.SigningContext,
 	leafStore fn.Option[AuxLeafStore]) ([]SignJob, []AuxSigJob,
 	chan struct{}, error) {
 
@@ -3389,7 +3494,12 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 	txHash := remoteCommitView.txn.TxHash()
 	dustLimit := remoteChanCfg.DustLimit
 	feePerKw := remoteCommitView.feePerKw
-	sigHashType := HtlcSigHashType(chanType)
+	sigHashType, err := signingContext.EffectiveHashType(
+		HtlcSigHashType(chanType),
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 
 	// With the keys generated, we'll make a slice with enough capacity to
 	// hold potentially all the HTLCs. The actual slice may be a bit
@@ -3399,7 +3509,6 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 	sigBatch := make([]SignJob, 0, numSigs)
 	auxSigBatch := make([]AuxSigJob, 0, numSigs)
 
-	var err error
 	cancelChan := make(chan struct{})
 
 	diskCommit := remoteCommitView.toDiskCommit(lntypes.Remote)
@@ -4252,7 +4361,7 @@ func (lc *LightningChannel) SignNextCommitment(
 	}
 	sigBatch, auxSigBatch, cancelChan, err := genRemoteHtlcSigJobs(
 		keyRing, lc.channelState, leaseExpiry, newCommitView,
-		lc.leafStore,
+		lc.signingContext, lc.leafStore,
 	)
 	if err != nil {
 		return nil, err
@@ -5010,6 +5119,7 @@ func (lc *LightningChannel) recordSettlement(
 func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 	localCommitmentView *commitment, keyRing *CommitmentKeyRing,
 	htlcSigs []lnwire.Sig, leaseExpiry uint32,
+	signingContext input.SigningContext,
 	leafStore fn.Option[AuxLeafStore], auxSigner fn.Option[AuxSigner],
 	sigBlob fn.Option[tlv.Blob]) ([]VerifyJob, []AuxVerifyJob, error) {
 
@@ -5021,7 +5131,12 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 
 	txHash := localCommitmentView.txn.TxHash()
 	feePerKw := localCommitmentView.feePerKw
-	sigHashType := HtlcSigHashType(chanType)
+	sigHashType, err := signingContext.EffectiveHashType(
+		HtlcSigHashType(chanType),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// With the required state generated, we'll create a slice with large
 	// enough capacity to hold verification jobs for all HTLC's in this
@@ -5137,7 +5252,7 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 				}
 
 				hashCache := input.NewTxSigHashesV0Only(successTx)
-				sigHash, err := txscript.CalcWitnessSigHash(
+				sigHash, err := signingContext.CalcWitnessSigHash(
 					htlc.ourWitnessScript, hashCache,
 					sigHashType, successTx, 0,
 					htlcAmt,
@@ -5233,7 +5348,7 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 				hashCache := input.NewTxSigHashesV0Only(
 					timeoutTx,
 				)
-				sigHash, err := txscript.CalcWitnessSigHash(
+				sigHash, err := signingContext.CalcWitnessSigHash(
 					htlc.ourWitnessScript, hashCache,
 					sigHashType, timeoutTx, 0,
 					htlcAmt,
@@ -5516,7 +5631,8 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 	}
 	verifyJobs, auxVerifyJobs, err := genHtlcSigValidationJobs(
 		lc.channelState, localCommitmentView, keyRing,
-		commitSigs.HtlcSigs, leaseExpiry, lc.leafStore, lc.auxSigner,
+		commitSigs.HtlcSigs, leaseExpiry, lc.signingContext,
+		lc.leafStore, lc.auxSigner,
 		auxSigBlob,
 	)
 	if err != nil {
@@ -5598,8 +5714,8 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 		)
 		hashCache := txscript.NewTxSigHashes(localCommitTx, prevFetcher)
 
-		sigHash, err := txscript.CalcWitnessSigHash(
-			multiSigScript, hashCache, txscript.SigHashAll,
+		sigHash, err := lc.signingContext.CalcWitnessSigHash(
+			multiSigScript, hashCache, lc.signDesc.HashType,
 			localCommitTx, 0, int64(lc.channelState.Capacity),
 		)
 		if err != nil {
@@ -6946,6 +7062,24 @@ type TaprootSignedCommitTxInputs struct {
 	TapscriptRoot fn.Option[chainhash.Hash]
 }
 
+func validateSignedCommitSigningContext(inputs SignedCommitTxInputs,
+	signer input.Signer) error {
+	provider, ok := signer.(input.SigningContextProvider)
+	if !ok || !provider.SigningContext().IsBTG() {
+		return nil
+	}
+
+	if inputs.Taproot.IsSome() {
+		return fmt.Errorf("BTG candidate signing does not support Taproot commitments")
+	}
+	if inputs.SignDesc == nil || inputs.SignDesc.HashType !=
+		txscript.SigHashAll|txscript.SigHashForkID {
+		return fmt.Errorf("BTG commitment descriptor must use SIGHASH_ALL with ForkID")
+	}
+
+	return nil
+}
+
 // GetSignedCommitTx creates the witness stack of a channel commitment
 // transaction. It can handle all commitment types (taproot, legacy). It is
 // exported to give outside tooling the possibility to recreate the witness.
@@ -6953,6 +7087,9 @@ type TaprootSignedCommitTxInputs struct {
 // from a Static Channel Backup (SCB).
 func GetSignedCommitTx(inputs SignedCommitTxInputs,
 	signer input.Signer) (*wire.MsgTx, error) {
+	if err := validateSignedCommitSigningContext(inputs, signer); err != nil {
+		return nil, err
+	}
 
 	commitTx := inputs.CommitTx.Copy()
 
@@ -7053,10 +7190,11 @@ func GetSignedCommitTx(inputs SignedCommitTxInputs,
 
 		// With the final signature generated, create the witness stack
 		// required to spend from the multi-sig output.
-		witness = input.SpendMultiSig(
+		witness = input.SpendMultiSigWithHashType(
 			inputs.SignDesc.WitnessScript,
 			inputs.OurKey.PubKey.SerializeCompressed(), ourSig,
 			inputs.TheirKey.PubKey.SerializeCompressed(), theirSig,
+			inputs.SignDesc.HashType,
 		)
 	}
 
@@ -7170,8 +7308,16 @@ func NewUnilateralCloseSummary(chanState *channeldb.OpenChannel, //nolint:funlen
 	signer input.Signer, commitSpend *chainntnfs.SpendDetail,
 	remoteCommit channeldb.ChannelCommitment, commitPoint *btcec.PublicKey,
 	leafStore fn.Option[AuxLeafStore],
-	auxResolver fn.Option[AuxContractResolver]) (*UnilateralCloseSummary,
+	auxResolver fn.Option[AuxContractResolver],
+	signingContexts ...input.SigningContext) (*UnilateralCloseSummary,
 	error) {
+	var signingContext input.SigningContext
+	if len(signingContexts) > 0 {
+		signingContext = signingContexts[0]
+	}
+	if err := validateSignerSigningContext(signer, signingContext); err != nil {
+		return nil, err
+	}
 
 	// First, we'll generate the commitment point and the revocation point
 	// so we can re-construct the HTLC state and also our payment key.
@@ -7213,7 +7359,7 @@ func NewUnilateralCloseSummary(chanState *channeldb.OpenChannel, //nolint:funlen
 		&chanState.RemoteChanCfg, commitSpend.SpendingTx,
 		commitTxHeight, chanState.ChanType,
 		isRemoteInitiator, leaseExpiry, chanState, auxResult.AuxLeaves,
-		auxResolver,
+		signingContext, auxResolver,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create htlc resolutions: %w",
@@ -7273,7 +7419,8 @@ func NewUnilateralCloseSummary(chanState *channeldb.OpenChannel, //nolint:funlen
 					Value:    localBalance,
 					PkScript: selfScript.PkScript(),
 				},
-				HashType: sweepSigHash(chanState.ChanType),
+				HashType: contextualHashType(signingContext,
+					sweepSigHash(chanState.ChanType)),
 			},
 			MaturityDelay: maturityDelay,
 		}
@@ -7509,6 +7656,7 @@ func newOutgoingHtlcResolution(signer input.Signer,
 	whoseCommit lntypes.ChannelParty, isCommitFromInitiator bool,
 	chanType channeldb.ChannelType, chanState *channeldb.OpenChannel,
 	auxLeaves fn.Option[CommitAuxLeaves],
+	signingContext input.SigningContext,
 	auxResolver fn.Option[AuxContractResolver],
 ) (*OutgoingHtlcResolution, error) {
 
@@ -7560,7 +7708,8 @@ func newOutgoingHtlcResolution(signer input.Signer,
 				PkScript: htlcPkScript,
 				Value:    int64(htlc.Amt.ToSatoshis()),
 			},
-			HashType:          sweepSigHash(chanType),
+			HashType: contextualHashType(signingContext,
+				sweepSigHash(chanType)),
 			PrevOutputFetcher: prevFetcher,
 		}
 
@@ -7657,11 +7806,12 @@ func newOutgoingHtlcResolution(signer input.Signer,
 	)
 	hashCache := txscript.NewTxSigHashes(timeoutTx, prevFetcher)
 	timeoutSignDesc := input.SignDescriptor{
-		KeyDesc:           localChanCfg.HtlcBasePoint,
-		SingleTweak:       keyRing.LocalHtlcKeyTweak,
-		WitnessScript:     htlcWitnessScript,
-		Output:            txOut,
-		HashType:          sweepSigHash(chanType),
+		KeyDesc:       localChanCfg.HtlcBasePoint,
+		SingleTweak:   keyRing.LocalHtlcKeyTweak,
+		WitnessScript: htlcWitnessScript,
+		Output:        txOut,
+		HashType: contextualHashType(signingContext,
+			sweepSigHash(chanType)),
 		PrevOutputFetcher: prevFetcher,
 		SigHashes:         hashCache,
 		InputIndex:        0,
@@ -7674,7 +7824,8 @@ func newOutgoingHtlcResolution(signer input.Signer,
 
 	// With the sign desc created, we can now construct the full witness
 	// for the timeout transaction, and populate it as well.
-	sigHashType := HtlcSigHashType(chanType)
+	sigHashType := contextualHashType(signingContext,
+		HtlcSigHashType(chanType))
 	var timeoutWitness wire.TxWitness
 	if scriptTree, ok := htlcScriptInfo.(input.TapscriptDescriptor); ok {
 		timeoutSignDesc.SignMethod = input.TaprootScriptSpendSignMethod
@@ -7785,7 +7936,8 @@ func newOutgoingHtlcResolution(signer input.Signer,
 			PkScript: htlcSweepScript.PkScript(),
 			Value:    int64(secondLevelOutputAmt),
 		},
-		HashType: sweepSigHash(chanType),
+		HashType: contextualHashType(signingContext,
+			sweepSigHash(chanType)),
 		PrevOutputFetcher: txscript.NewCannedPrevOutputFetcher(
 			htlcSweepScript.PkScript(),
 			int64(secondLevelOutputAmt),
@@ -7883,6 +8035,7 @@ func newIncomingHtlcResolution(signer input.Signer,
 	whoseCommit lntypes.ChannelParty, isCommitFromInitiator bool,
 	chanType channeldb.ChannelType, chanState *channeldb.OpenChannel,
 	auxLeaves fn.Option[CommitAuxLeaves],
+	signingContext input.SigningContext,
 	auxResolver fn.Option[AuxContractResolver],
 ) (*IncomingHtlcResolution, error) {
 
@@ -7934,7 +8087,8 @@ func newIncomingHtlcResolution(signer input.Signer,
 				PkScript: htlcPkScript,
 				Value:    int64(htlc.Amt.ToSatoshis()),
 			},
-			HashType:          sweepSigHash(chanType),
+			HashType: contextualHashType(signingContext,
+				sweepSigHash(chanType)),
 			PrevOutputFetcher: prevFetcher,
 		}
 
@@ -8026,11 +8180,12 @@ func newIncomingHtlcResolution(signer input.Signer,
 	)
 	hashCache := txscript.NewTxSigHashes(successTx, prevFetcher)
 	successSignDesc := input.SignDescriptor{
-		KeyDesc:           localChanCfg.HtlcBasePoint,
-		SingleTweak:       keyRing.LocalHtlcKeyTweak,
-		WitnessScript:     htlcWitnessScript,
-		Output:            txOut,
-		HashType:          sweepSigHash(chanType),
+		KeyDesc:       localChanCfg.HtlcBasePoint,
+		SingleTweak:   keyRing.LocalHtlcKeyTweak,
+		WitnessScript: htlcWitnessScript,
+		Output:        txOut,
+		HashType: contextualHashType(signingContext,
+			sweepSigHash(chanType)),
 		PrevOutputFetcher: prevFetcher,
 		SigHashes:         hashCache,
 		InputIndex:        0,
@@ -8046,7 +8201,8 @@ func newIncomingHtlcResolution(signer input.Signer,
 	// will be supplied by the contract resolver, either directly or when it
 	// becomes known.
 	var successWitness wire.TxWitness
-	sigHashType := HtlcSigHashType(chanType)
+	sigHashType := contextualHashType(signingContext,
+		HtlcSigHashType(chanType))
 	if scriptTree, ok := scriptInfo.(input.TapscriptDescriptor); ok {
 		successSignDesc.SignMethod = input.TaprootScriptSpendSignMethod
 
@@ -8155,7 +8311,8 @@ func newIncomingHtlcResolution(signer input.Signer,
 			PkScript: htlcSweepScript.PkScript(),
 			Value:    int64(secondLevelOutputAmt),
 		},
-		HashType: sweepSigHash(chanType),
+		HashType: contextualHashType(signingContext,
+			sweepSigHash(chanType)),
 		PrevOutputFetcher: txscript.NewCannedPrevOutputFetcher(
 			htlcSweepScript.PkScript(),
 			int64(secondLevelOutputAmt),
@@ -8268,6 +8425,7 @@ func extractHtlcResolutions(feePerKw chainfee.SatPerKWeight,
 	chanType channeldb.ChannelType, isCommitFromInitiator bool,
 	leaseExpiry uint32, chanState *channeldb.OpenChannel,
 	auxLeaves fn.Option[CommitAuxLeaves],
+	signingContext input.SigningContext,
 	auxResolver fn.Option[AuxContractResolver]) (*HtlcResolutions, error) {
 
 	// TODO(roasbeef): don't need to swap csv delay?
@@ -8303,7 +8461,8 @@ func extractHtlcResolutions(feePerKw chainfee.SatPerKWeight,
 				signer, localChanCfg, commitTx, commitTxHeight,
 				&htlc, keyRing, feePerKw, uint32(csvDelay),
 				leaseExpiry, whoseCommit, isCommitFromInitiator,
-				chanType, chanState, auxLeaves, auxResolver,
+				chanType, chanState, auxLeaves, signingContext,
+				auxResolver,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("incoming resolution "+
@@ -8318,7 +8477,7 @@ func extractHtlcResolutions(feePerKw chainfee.SatPerKWeight,
 			signer, localChanCfg, commitTx, commitTxHeight, &htlc,
 			keyRing, feePerKw, uint32(csvDelay), leaseExpiry,
 			whoseCommit, isCommitFromInitiator, chanType, chanState,
-			auxLeaves, auxResolver,
+			auxLeaves, signingContext, auxResolver,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("outgoing resolution "+
@@ -8472,7 +8631,7 @@ func (lc *LightningChannel) ForceClose(opts ...ForceCloseOpt) (
 	summary, err := NewLocalForceCloseSummary(
 		lc.channelState, lc.Signer, commitTx,
 		0, localCommitment.CommitHeight, lc.leafStore,
-		lc.auxResolver,
+		lc.auxResolver, lc.signingContext,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to gen force close "+
@@ -8491,8 +8650,16 @@ func (lc *LightningChannel) ForceClose(opts ...ForceCloseOpt) (
 func NewLocalForceCloseSummary(chanState *channeldb.OpenChannel,
 	signer input.Signer, commitTx *wire.MsgTx, commitTxHeight uint32,
 	stateNum uint64, leafStore fn.Option[AuxLeafStore],
-	auxResolver fn.Option[AuxContractResolver]) (*LocalForceCloseSummary,
+	auxResolver fn.Option[AuxContractResolver],
+	signingContexts ...input.SigningContext) (*LocalForceCloseSummary,
 	error) {
+	var signingContext input.SigningContext
+	if len(signingContexts) > 0 {
+		signingContext = signingContexts[0]
+	}
+	if err := validateSignerSigningContext(signer, signingContext); err != nil {
+		return nil, err
+	}
 
 	// Re-derive the original pkScript for to-self output within the
 	// commitment transaction. We'll need this to find the corresponding
@@ -8593,7 +8760,8 @@ func NewLocalForceCloseSummary(chanState *channeldb.OpenChannel,
 					PkScript: delayOut.PkScript,
 					Value:    localBalance,
 				},
-				HashType: sweepSigHash(chanState.ChanType),
+				HashType: contextualHashType(signingContext,
+					sweepSigHash(chanState.ChanType)),
 			},
 			MaturityDelay: csvTimeout,
 		}
@@ -8661,7 +8829,7 @@ func NewLocalForceCloseSummary(chanState *channeldb.OpenChannel,
 		signer, localCommit.Htlcs, keyRing, &chanState.LocalChanCfg,
 		&chanState.RemoteChanCfg, commitTx, commitTxHeight,
 		chanState.ChanType, chanState.IsInitiator, leaseExpiry,
-		chanState, auxResult.AuxLeaves, auxResolver,
+		chanState, auxResult.AuxLeaves, signingContext, auxResolver,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to gen htlc resolution: %w", err)
@@ -9038,9 +9206,9 @@ func (lc *LightningChannel) CompleteCooperativeClose(
 			SerializeCompressed()
 		theirKey := lc.channelState.RemoteChanCfg.MultiSigKey.PubKey.
 			SerializeCompressed()
-		witness := input.SpendMultiSig(
+		witness := input.SpendMultiSigWithHashType(
 			lc.signDesc.WitnessScript, ourKey, localSig, theirKey,
-			remoteSig,
+			remoteSig, lc.signDesc.HashType,
 		)
 		closeTx.TxIn[0].Witness = witness
 	}
@@ -9048,7 +9216,8 @@ func (lc *LightningChannel) CompleteCooperativeClose(
 	// Validate the finalized transaction to ensure the output script is
 	// properly met, and that the remote peer supplied a valid signature.
 	vm, err := txscript.NewEngine(
-		prevOut.PkScript, closeTx, 0, txscript.StandardVerifyFlags, nil,
+		prevOut.PkScript, closeTx, 0,
+		lc.signingContext.ScriptFlags(txscript.StandardVerifyFlags), nil,
 		hashCache, prevOut.Value, prevOutputFetcher,
 	)
 	if err != nil {

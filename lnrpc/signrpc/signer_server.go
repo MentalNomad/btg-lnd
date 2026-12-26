@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"path/filepath"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -132,6 +131,10 @@ type Server struct {
 	cfg *Config
 }
 
+func btgOnchainSigningDisabledError() error {
+	return fmt.Errorf("on-chain SignRPC and MuSig2 signing are not enabled in the BTG candidate")
+}
+
 // A compile time check to ensure that Server fully implements the SignerServer
 // gRPC service.
 var _ SignerServer = (*Server)(nil)
@@ -154,29 +157,21 @@ func New(cfg *Config) (*Server, lnrpc.MacaroonPerms, error) {
 	// to see if we need to create it or not. If stateless_init is set
 	// then we don't write the macaroons.
 	macFilePath := cfg.SignerMacPath
-	if cfg.MacService != nil && !cfg.MacService.StatelessInit &&
-		!lnrpc.FileExists(macFilePath) {
-
-		log.Infof("Making macaroons for Signer RPC Server at: %v",
-			macFilePath)
-
-		// At this point, we know that the signer macaroon doesn't yet,
-		// exist, so we need to create it with the help of the main
-		// macaroon service.
-		signerMac, err := cfg.MacService.NewMacaroon(
-			context.Background(), macaroons.DefaultRootKeyID,
-			macaroonOps...,
-		)
+	if cfg.MacService != nil && !cfg.MacService.StatelessInit {
+		err := macaroons.EnsurePrivateFile(macFilePath,
+			func() ([]byte, error) {
+				log.Infof("Making macaroons for Signer RPC Server at: %v",
+					macFilePath)
+				signerMac, err := cfg.MacService.NewMacaroon(
+					context.Background(), macaroons.DefaultRootKeyID,
+					macaroonOps...,
+				)
+				if err != nil {
+					return nil, err
+				}
+				return signerMac.M().MarshalBinary()
+			})
 		if err != nil {
-			return nil, nil, err
-		}
-		signerMacBytes, err := signerMac.M().MarshalBinary()
-		if err != nil {
-			return nil, nil, err
-		}
-		err = os.WriteFile(macFilePath, signerMacBytes, 0644)
-		if err != nil {
-			_ = os.Remove(macFilePath)
 			return nil, nil, err
 		}
 	}
@@ -277,6 +272,7 @@ func (r *ServerShell) CreateSubServer(configRegistry lnrpc.SubServerConfigDispat
 // NOTE: The resulting signature should be void of a sighash byte.
 func (s *Server) SignOutputRaw(_ context.Context, in *SignReq) (*SignResp,
 	error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	switch {
 	// If the client doesn't specify a transaction, then there's nothing to
@@ -507,6 +503,7 @@ func (s *Server) SignOutputRaw(_ context.Context, in *SignReq) (*SignResp,
 // the TxOut field, the value in that same field, and finally the input index.
 func (s *Server) ComputeInputScript(ctx context.Context,
 	in *SignReq) (*InputScriptResp, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	switch {
 	// If the client doesn't specify a transaction, then there's nothing to
@@ -857,6 +854,7 @@ func (s *Server) DeriveSharedKey(_ context.Context, in *SharedKeyRequest) (
 // combined MuSig2 combined public key, applying the given tweaks.
 func (s *Server) MuSig2CombineKeys(_ context.Context,
 	in *MuSig2CombineKeysRequest) (*MuSig2CombineKeysResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check the now mandatory version first. We made the version mandatory,
 	// so we don't get unexpected/undefined behavior for old clients that
@@ -951,6 +949,7 @@ func secNonceToPubNonce(secNonce [musig2.SecNonceSize]byte,
 // submitted as well to reduce the number of RPC calls necessary later on.
 func (s *Server) MuSig2CreateSession(_ context.Context,
 	in *MuSig2SessionRequest) (*MuSig2SessionResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check the now mandatory version first. We made the version mandatory,
 	// so we don't get unexpected/undefined behavior for old clients that
@@ -1057,6 +1056,7 @@ func (s *Server) MuSig2CreateSession(_ context.Context,
 // participants for a session identified by its ID.
 func (s *Server) MuSig2RegisterNonces(_ context.Context,
 	in *MuSig2RegisterNoncesRequest) (*MuSig2RegisterNoncesResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check session ID length.
 	sessionID, err := parseMuSig2SessionID(in.SessionId)
@@ -1094,6 +1094,7 @@ func (s *Server) MuSig2RegisterNonces(_ context.Context,
 func (s *Server) MuSig2RegisterCombinedNonce(_ context.Context,
 	in *MuSig2RegisterCombinedNonceRequest) (
 	*MuSig2RegisterCombinedNonceResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check session ID length.
 	sessionID, err := parseMuSig2SessionID(in.SessionId)
@@ -1126,6 +1127,7 @@ func (s *Server) MuSig2RegisterCombinedNonce(_ context.Context,
 func (s *Server) MuSig2GetCombinedNonce(_ context.Context,
 	in *MuSig2GetCombinedNonceRequest) (
 	*MuSig2GetCombinedNonceResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check session ID length.
 	sessionID, err := parseMuSig2SessionID(in.SessionId)
@@ -1152,6 +1154,7 @@ func (s *Server) MuSig2GetCombinedNonce(_ context.Context,
 // can be removed from memory once the signature was produced.
 func (s *Server) MuSig2Sign(_ context.Context,
 	in *MuSig2SignRequest) (*MuSig2SignResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check session ID length.
 	sessionID, err := parseMuSig2SessionID(in.SessionId)
@@ -1188,6 +1191,7 @@ func (s *Server) MuSig2Sign(_ context.Context,
 // registered, the final signature will be combined and returned.
 func (s *Server) MuSig2CombineSig(_ context.Context,
 	in *MuSig2CombineSigRequest) (*MuSig2CombineSigResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check session ID length.
 	sessionID, err := parseMuSig2SessionID(in.SessionId)
@@ -1229,6 +1233,7 @@ func (s *Server) MuSig2CombineSig(_ context.Context,
 // MuSig2Cleanup removes a session from memory to free up resources.
 func (s *Server) MuSig2Cleanup(_ context.Context,
 	in *MuSig2CleanupRequest) (*MuSig2CleanupResponse, error) {
+	return nil, btgOnchainSigningDisabledError()
 
 	// Check session ID length.
 	sessionID, err := parseMuSig2SessionID(in.SessionId)

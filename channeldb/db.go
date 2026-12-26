@@ -35,6 +35,7 @@ import (
 	"github.com/lightningnetwork/lnd/clock"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/invoices"
+	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
@@ -319,6 +320,24 @@ var (
 			number:    35,
 			migration: migration35.MigrateWaitingProofStore,
 		},
+		{
+			// Prevent older binaries from using a nursery store after
+			// admission provenance has been introduced.
+			number:    NurseryProvenanceVersion,
+			migration: migrateNurseryProvenance,
+		},
+		{
+			// Reject binaries that can publish without the durable
+			// prepublication journal. Earlier Fresh claims lack a complete
+			// offer history and must be demoted.
+			number:    NurseryJournalVersion,
+			migration: migrateNurseryJournal,
+		},
+		{
+			// Make the journal root mandatory before wallet startup.
+			number:    NurseryJournalRootVersion,
+			migration: migrateNurseryJournalRoot,
+		},
 	}
 
 	// optionalVersions stores all optional migrations that are applied
@@ -479,11 +498,45 @@ var dbTopLevelBuckets = [][]byte{
 	historicalChannelBucket,
 }
 
-// Wipe completely deletes all saved state within all used buckets within the
-// database. The deletion is done in a single transaction, therefore this
-// operation is fully atomic.
+// migrationBucketVersion returns the mandatory database version that creates
+// a top-level bucket. These buckets must be left absent during initialization
+// when an older versioned DB is being opened, so their migrations can create
+// them in order. Keep this list in sync with the CreateTLB migrations in
+// dbVersions.
+func migrationBucketVersion(bucket []byte) (uint32, bool) {
+	switch string(bucket) {
+	case string(payAddrIndexBucket):
+		return 14, true
+	case string(closeSummaryBucket):
+		return 17, true
+	case string(peersBucket):
+		return 18, true
+	case string(outpointBucket):
+		return 19, true
+	case string(setIDIndexBucket):
+		return 22, true
+	case string(chanIDBucket):
+		return 28, true
+	default:
+		return 0, false
+	}
+}
+
+// Wipe deletes the standard channel DB buckets in one transaction. Nursery
+// provenance and the publication journal are retained as uncertainty records.
 func (d *DB) Wipe() error {
 	err := kvdb.Update(d, func(tx kvdb.RwTx) error {
+		if _, err := FetchNurseryProvenance(tx); err != nil {
+			return err
+		}
+		if tx.ReadWriteBucket(nurseryJournalBucketKey) == nil {
+			return fmt.Errorf("nursery journal bucket absent")
+		}
+		if err := putNurseryProvenance(
+			tx, NurseryProvenanceLegacy,
+		); err != nil {
+			return err
+		}
 		for _, tlb := range dbTopLevelBuckets {
 			err := tx.DeleteTopLevelBucket(tlb)
 			if err != nil && err != kvdb.ErrBucketNotFound {
@@ -512,8 +565,87 @@ func initChannelDB(db kvdb.Backend) error {
 
 		meta := &Meta{}
 		metaErr := FetchMeta(meta, tx)
+		newDB := errors.Is(metaErr, ErrMetaNotFound)
+		missingVersion := errors.Is(metaErr, ErrDBVersionNotFound)
+
+		// Return unexpected metadata errors before creating any buckets. Only
+		// a fresh DB and the explicitly supported missing-version recovery
+		// path may have no version number here.
+		if metaErr != nil && !newDB && !missingVersion {
+			return metaErr
+		}
+		if missingVersion &&
+			tx.ReadBucket(nurseryJournalBucketKey) == nil {
+
+			return fmt.Errorf("nursery journal bucket absent with " +
+				"missing DB version")
+		}
+
+		// The current journal epoch cannot establish a complete
+		// never-offered history. A new backend and a partial old backend
+		// both start Legacy when metadata is absent.
+		if newDB {
+			if tx.ReadBucket(nurseryJournalBucketKey) == nil {
+				hasBuckets := false
+				if err := tx.ForEachBucket(func(_ []byte) error {
+					hasBuckets = true
+					return nil
+				}); err != nil {
+					return err
+				}
+				if hasBuckets {
+					return fmt.Errorf("nursery journal bucket " +
+						"absent from nonempty backend")
+				}
+			}
+			if tx.ReadBucket(nurseryProvenanceBucketKey) != nil {
+				if _, err := FetchNurseryProvenance(tx); err != nil {
+					return err
+				}
+			}
+			if err := putNurseryProvenance(
+				tx, NurseryProvenanceLegacy,
+			); err != nil {
+				return err
+			}
+			if tx.ReadWriteBucket(nurseryJournalBucketKey) == nil {
+				if _, err := tx.CreateTopLevelBucket(
+					nurseryJournalBucketKey,
+				); err != nil {
+					return err
+				}
+			}
+		} else if metaErr == nil &&
+			meta.DbVersionNumber >= NurseryProvenanceVersion {
+
+			mode, err := FetchNurseryProvenance(tx)
+			if err != nil {
+				return err
+			}
+			if meta.DbVersionNumber >= NurseryJournalVersion &&
+				mode != NurseryProvenanceLegacy {
+
+				return fmt.Errorf("unsupported nursery provenance " +
+					"mode for journal epoch")
+			}
+			if meta.DbVersionNumber >= NurseryJournalRootVersion &&
+				tx.ReadBucket(nurseryJournalBucketKey) == nil {
+
+				return fmt.Errorf("nursery journal bucket absent")
+			}
+		}
 
 		for _, tlb := range dbTopLevelBuckets {
+			// For a versioned DB, let migrations create buckets that did not
+			// exist at its recorded version. Once the recorded version has
+			// passed the creating migration, retain init's repair behavior.
+			if metaErr == nil {
+				createdAt, migrationOwned := migrationBucketVersion(tlb)
+				if migrationOwned && meta.DbVersionNumber < createdAt {
+					continue
+				}
+			}
+
 			if _, err := tx.CreateTopLevelBucket(tlb); err != nil {
 				return err
 			}
@@ -1737,9 +1869,56 @@ func (c *ChannelStateDB) RestoreChannelShells(channelShells ...*ChannelShell) er
 			// already exists, then in order to ensure this method
 			// is idempotent, we'll continue to the next step.
 			channel.Db = c
+			var chanPoint bytes.Buffer
+			if err := graphdb.WriteOutpoint(
+				&chanPoint, &channel.FundingOutpoint,
+			); err != nil {
+				return err
+			}
+			outpoints := tx.ReadBucket(outpointBucket)
+			channelIDs := tx.ReadBucket(chanIDBucket)
+			chanID := lnwire.NewChanIDFromOutPoint(
+				channel.FundingOutpoint,
+			)
+			indexed := outpoints != nil && channelIDs != nil &&
+				outpoints.Get(chanPoint.Bytes()) != nil &&
+				channelIDs.Get(chanID[:]) != nil
 			err := syncNewChannel(
 				tx, channel, channelShell.NodeAddrs,
 			)
+			if errors.Is(err, ErrChanAlreadyExists) {
+				// An older/incomplete DB may have a channel bucket
+				// without both indexes. In that case fullSync can have
+				// written new index entries before detecting the bucket.
+				// Returning the error rolls back the entire transaction.
+				if !indexed {
+					return fmt.Errorf("%w: %w",
+						ErrRestoredShellConflict, err)
+				}
+				// A repeated SCB restore must not overwrite an existing
+				// channel. Only the same recovery shell is safe to skip;
+				// an active channel or a conflicting backup remains an
+				// error.
+				chanBucket, lookupErr := fetchChanBucketRw(
+					tx, channel.IdentityPub,
+					&channel.FundingOutpoint, channel.ChainHash,
+				)
+				if lookupErr != nil {
+					return fmt.Errorf("%w: %w",
+						ErrRestoredShellConflict, err)
+				}
+				existing, lookupErr := fetchOpenChannel(
+					chanBucket, &channel.FundingOutpoint,
+				)
+				if lookupErr != nil {
+					return lookupErr
+				}
+				if !sameRestoredChannelShell(existing, channel) {
+					return fmt.Errorf("%w: %w",
+						ErrRestoredShellConflict, err)
+				}
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -1752,6 +1931,58 @@ func (c *ChannelStateDB) RestoreChannelShells(channelShells ...*ChannelShell) er
 	}
 
 	return nil
+}
+
+// sameRestoredChannelShell checks the recovery fields that an SCB can restore.
+// It deliberately excludes live commitment state, which a restored shell does
+// not contain and must never overwrite on a repeated import.
+func sameRestoredChannelShell(existing, incoming *OpenChannel) bool {
+	if !existing.HasChanStatus(ChanStatusRestored) ||
+		existing.ChanType != incoming.ChanType ||
+		existing.ChainHash != incoming.ChainHash ||
+		existing.FundingOutpoint != incoming.FundingOutpoint ||
+		existing.ShortChannelID != incoming.ShortChannelID ||
+		existing.IsInitiator != incoming.IsInitiator ||
+		existing.IsPending != incoming.IsPending ||
+		existing.Capacity != incoming.Capacity ||
+		existing.ThawHeight != incoming.ThawHeight ||
+		!sameShellPubKey(existing.IdentityPub, incoming.IdentityPub) ||
+		!sameShellPubKey(existing.RemoteCurrentRevocation,
+			incoming.RemoteCurrentRevocation) ||
+		!sameShellConfig(existing.LocalChanCfg, incoming.LocalChanCfg) ||
+		!sameShellConfig(existing.RemoteChanCfg, incoming.RemoteChanCfg) ||
+		existing.RevocationProducer == nil ||
+		incoming.RevocationProducer == nil {
+		return false
+	}
+
+	existingSecret, err := existing.RevocationProducer.AtIndex(0)
+	if err != nil {
+		return false
+	}
+	incomingSecret, err := incoming.RevocationProducer.AtIndex(0)
+	return err == nil && *existingSecret == *incomingSecret
+}
+
+func sameShellConfig(a, b ChannelConfig) bool {
+	return a.CsvDelay == b.CsvDelay &&
+		sameShellKey(a.MultiSigKey, b.MultiSigKey) &&
+		sameShellKey(a.RevocationBasePoint, b.RevocationBasePoint) &&
+		sameShellKey(a.PaymentBasePoint, b.PaymentBasePoint) &&
+		sameShellKey(a.DelayBasePoint, b.DelayBasePoint) &&
+		sameShellKey(a.HtlcBasePoint, b.HtlcBasePoint)
+}
+
+func sameShellKey(a, b keychain.KeyDescriptor) bool {
+	return a.KeyLocator == b.KeyLocator &&
+		sameShellPubKey(a.PubKey, b.PubKey)
+}
+
+func sameShellPubKey(a, b *btcec.PublicKey) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.IsEqual(b)
 }
 
 // AddrsForNode consults the channel database for all addresses known to the

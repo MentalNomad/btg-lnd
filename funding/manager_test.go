@@ -6117,6 +6117,64 @@ func TestMapGossipError(t *testing.T) {
 	})
 }
 
+// TestChannelReadyBorkedChannel verifies that a late channel_ready cannot
+// complete funding or add a link after a channel has been marked borked.
+// In particular, the missing remote next revocation point must not make the
+// message look like an ordinary first channel_ready.
+func TestChannelReadyBorkedChannel(t *testing.T) {
+	alice, bob := setupFundingManagers(t)
+	t.Cleanup(func() {
+		tearDownFundingManagers(t, alice, bob)
+	})
+
+	updateChan := make(chan *lnrpc.OpenStatusUpdate)
+	fundingPoint, _ := openChannel(
+		t, alice, bob, 500000, 0, 1, updateChan, false, nil,
+	)
+	chanID := lnwire.NewChanIDFromOutPoint(*fundingPoint)
+	findChannel := alice.fundingMgr.cfg.FindChannel
+	channel, err := findChannel(bob.IdentityKey(), chanID)
+	require.NoError(t, err)
+	require.NoError(t, channel.MarkAsOpen(lnwire.ShortChannelID{
+		BlockHeight: fundingBroadcastHeight,
+	}))
+	require.NoError(t, channel.MarkBorked())
+	require.True(t, channel.RemoteNextRevocation.IsNone())
+	require.False(t, channel.IsPending)
+	// The fixture has not delivered a confirmation notification. Clear its
+	// discovery wait to model a late message after that phase has ended.
+	alice.fundingMgr.localDiscoverySignals.Delete(chanID)
+
+	ready := &lnwire.ChannelReady{
+		ChanID:                 chanID,
+		NextPerCommitmentPoint: bob.IdentityKey(),
+	}
+	alice.fundingMgr.handleChannelReady(bob, ready)
+	_, loaded := alice.fundingMgr.handleChannelReadyBarriers.Load(chanID)
+	require.False(t, loaded)
+
+	// Exercise the delayed-discovery branch's handler directly as well. If
+	// it tries to hand the channel to Bob, receive the request so the test
+	// fails promptly instead of leaving AddNewChannel blocked on its send.
+	processed := make(chan struct{})
+	go func() {
+		defer close(processed)
+		alice.fundingMgr.processChannelReady(bob, ready)
+	}()
+	select {
+	case added := <-bob.newChannels:
+		added.err <- errors.New("borked channel must not become active")
+		t.Fatal("borked channel was handed to the peer as an active link")
+	case <-processed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late channel_ready processing did not complete")
+	}
+	channel, err = findChannel(bob.IdentityKey(), chanID)
+	require.NoError(t, err)
+	require.True(t, channel.IsOffchainDisabled())
+	require.True(t, channel.RemoteNextRevocation.IsNone())
+}
+
 // TestChannelReadyUnknownChannelID verifies that channel_ready messages
 // referencing ChannelIDs unknown to the funding manager are consumed without
 // stalling the coordinator. After a batch of such messages drains through,

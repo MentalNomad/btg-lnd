@@ -1135,6 +1135,11 @@ func (r *rpcServer) sendCoinsOnChain(paymentMap map[string]int64,
 	if err != nil {
 		return nil, err
 	}
+	if err := lnwallet.ValidateBTGCandidateRecipientOutputs(
+		r.cfg.ActiveNetParams.Params, outputs,
+	); err != nil {
+		return nil, err
+	}
 
 	// We first do a dry run, to sanity check we won't spend our wallet
 	// balance below the reserved amount.
@@ -1357,6 +1362,29 @@ func maybeUseDefaultConf(satPerByte int64, satPerVByte uint64,
 // SendMany, this RPC call only allows creating a single output at a time.
 func (r *rpcServer) SendCoins(ctx context.Context,
 	in *lnrpc.SendCoinsRequest) (*lnrpc.SendCoinsResponse, error) {
+	// Validate the destination before consulting the wallet or constructing a
+	// SendAll sweep. The sweep path bypasses sendCoinsOnChain and the regular
+	// BtcWallet output methods.
+	targetAddr, err := btcutil.DecodeAddress(
+		in.Addr, r.cfg.ActiveNetParams.Params,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !targetAddr.IsForNet(r.cfg.ActiveNetParams.Params) {
+		return nil, fmt.Errorf("address: %v is not valid for this network: %v",
+			targetAddr.String(), r.cfg.ActiveNetParams.Params.Name)
+	}
+	targetScript, err := txscript.PayToAddrScript(targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	if err := lnwallet.ValidateBTGCandidateRecipientOutputs(
+		r.cfg.ActiveNetParams.Params,
+		[]*wire.TxOut{{PkScript: targetScript}},
+	); err != nil {
+		return nil, err
+	}
 
 	// Keep the old behavior prior to 0.18.0 - when the user doesn't set
 	// fee rate or conf target, the default conf target of 6 is used.
@@ -1384,22 +1412,6 @@ func (r *rpcServer) SendCoins(ctx context.Context,
 		"send_all=%v, select_outpoints=%v",
 		in.Addr, btcutil.Amount(in.Amount), int64(feePerKw), minConfs,
 		in.SendAll, len(in.Outpoints))
-
-	// Decode the address receiving the coins, we need to check whether the
-	// address is valid for this network.
-	targetAddr, err := btcutil.DecodeAddress(
-		in.Addr, r.cfg.ActiveNetParams.Params,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// Make the check on the decoded address according to the active network.
-	if !targetAddr.IsForNet(r.cfg.ActiveNetParams.Params) {
-		return nil, fmt.Errorf("address: %v is not valid for this "+
-			"network: %v", targetAddr.String(),
-			r.cfg.ActiveNetParams.Params.Name)
-	}
 
 	// If the destination address parses to a valid pubkey, we assume the user
 	// accidentally tried to send funds to a bare pubkey address. This check is
@@ -1504,7 +1516,7 @@ func (r *rpcServer) SendCoins(ctx context.Context,
 			// ensures this is an address the wallet knows about,
 			// allowing us to pass the reserved value check.
 			changeAddr, err := r.server.cc.Wallet.NewAddress(
-				lnwallet.TaprootPubkey, true,
+				lnwallet.WitnessPubKey, true,
 				lnwallet.DefaultAccountName,
 			)
 			if err != nil {
@@ -1702,12 +1714,7 @@ func (r *rpcServer) NewAddress(ctx context.Context,
 		}
 
 	case lnrpc.AddressType_TAPROOT_PUBKEY:
-		addr, err = r.server.cc.Wallet.NewAddress(
-			lnwallet.TaprootPubkey, false, account,
-		)
-		if err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("Taproot wallet addresses are not enabled in the BTG candidate")
 
 	case lnrpc.AddressType_UNUSED_WITNESS_PUBKEY_HASH:
 		addr, err = r.server.cc.Wallet.LastUnusedAddress(
@@ -1726,12 +1733,7 @@ func (r *rpcServer) NewAddress(ctx context.Context,
 		}
 
 	case lnrpc.AddressType_UNUSED_TAPROOT_PUBKEY:
-		addr, err = r.server.cc.Wallet.LastUnusedAddress(
-			lnwallet.TaprootPubkey, account,
-		)
-		if err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("Taproot wallet addresses are not enabled in the BTG candidate")
 
 	default:
 		return nil, fmt.Errorf("unknown address type: %v", in.Type)
@@ -2138,6 +2140,9 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 			"while committing the maximum wallet balance towards " +
 			"the channel opening")
 	}
+	if in.FundingShim != nil {
+		return nil, fmt.Errorf("external PSBT and channel-point funding are not enabled in the BTG candidate")
+	}
 
 	// Fetch our own feature set and determine wumbo support early, as it's
 	// needed for both FundMax and explicit amount validation.
@@ -2304,6 +2309,11 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 		return nil, fmt.Errorf("error parsing upfront shutdown: %w",
 			err)
 	}
+	if len(script) > 0 && !lnwallet.ValidateUpfrontShutdown(
+		script, r.cfg.ActiveNetParams.Params,
+	) {
+		return nil, fmt.Errorf("only SegWit-v0 upfront shutdown addresses are enabled in the BTG candidate")
+	}
 
 	var channelType *lnwire.ChannelType
 	switch in.CommitmentType {
@@ -2325,41 +2335,13 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 		))
 
 	case lnrpc.CommitmentType_ANCHORS:
-		channelType = new(lnwire.ChannelType)
-		fv := lnwire.NewRawFeatureVector(
-			lnwire.StaticRemoteKeyRequired,
-			lnwire.AnchorsZeroFeeHtlcTxRequired,
-		)
-
-		if in.ZeroConf {
-			fv.Set(lnwire.ZeroConfRequired)
-		}
-
-		if in.ScidAlias {
-			fv.Set(lnwire.ScidAliasRequired)
-		}
-
-		*channelType = lnwire.ChannelType(*fv)
+		return nil, fmt.Errorf("anchor channels are not enabled in the BTG candidate")
 
 	case lnrpc.CommitmentType_SCRIPT_ENFORCED_LEASE:
-		channelType = new(lnwire.ChannelType)
-		fv := lnwire.NewRawFeatureVector(
-			lnwire.StaticRemoteKeyRequired,
-			lnwire.AnchorsZeroFeeHtlcTxRequired,
-			lnwire.ScriptEnforcedLeaseRequired,
-		)
-
-		if in.ZeroConf {
-			fv.Set(lnwire.ZeroConfRequired)
-		}
-
-		if in.ScidAlias {
-			fv.Set(lnwire.ScidAliasRequired)
-		}
-
-		*channelType = lnwire.ChannelType(*fv)
+		return nil, fmt.Errorf("script-enforced lease channels are not enabled in the BTG candidate")
 
 	case lnrpc.CommitmentType_SIMPLE_TAPROOT:
+		return nil, fmt.Errorf("Taproot channels are not enabled in the BTG candidate")
 		// If the taproot channel type is being set, then the channel
 		// MUST be private (unadvertised) for now.
 		if !in.Private {
@@ -2386,6 +2368,7 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 		*channelType = lnwire.ChannelType(*fv)
 
 	case lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL:
+		return nil, fmt.Errorf("Taproot channels are not enabled in the BTG candidate")
 		// If the final taproot channel type is being set, then the
 		// channel MUST be private (unadvertised) for now.
 		if !in.Private {
@@ -2409,6 +2392,7 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 		*channelType = lnwire.ChannelType(*fv)
 
 	case lnrpc.CommitmentType_SIMPLE_TAPROOT_OVERLAY:
+		return nil, fmt.Errorf("Taproot overlay channels are not enabled in the BTG candidate")
 		// If the taproot overlay channel type is being set, then the
 		// channel MUST be private.
 		if !in.Private {
@@ -2662,6 +2646,7 @@ func (r *rpcServer) OpenChannelSync(ctx context.Context,
 func (r *rpcServer) BatchOpenChannel(ctx context.Context,
 	in *lnrpc.BatchOpenChannelRequest) (*lnrpc.BatchOpenChannelResponse,
 	error) {
+	return nil, fmt.Errorf("batch channel opening is not enabled in the BTG candidate because it uses PSBT funding")
 
 	if err := r.canOpenChannel(); err != nil {
 		return nil, err
@@ -2992,6 +2977,11 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 			deliveryScript, err = txscript.PayToAddrScript(addr)
 			if err != nil {
 				return err
+			}
+			if !lnwallet.ValidateUpfrontShutdown(
+				deliveryScript, r.cfg.ActiveNetParams.Params,
+			) {
+				return fmt.Errorf("cooperative-close destination must be a SegWit-v0 address")
 			}
 		}
 
@@ -3902,9 +3892,32 @@ func (r *rpcServer) ChannelBalance(ctx context.Context,
 		customDataBuf            bytes.Buffer
 	)
 
-	openChannels, err := r.server.chanStateDB.FetchAllOpenChannels()
+	// FetchAllOpenChannels excludes every non-default status, including
+	// Borked. Use one retained-channel snapshot for both the persisted and
+	// live BTG suspension gates and ordinary balance aggregation. Other
+	// closing statuses remain excluded.
+	allChannels, err := r.server.chanStateDB.FetchAllChannels()
 	if err != nil {
 		return nil, err
+	}
+	openChannels := make([]*channeldb.OpenChannel, 0, len(allChannels))
+	for _, channel := range allChannels {
+		if channel.IsPending {
+			continue
+		}
+		switch channel.ChanStatus() {
+		case channeldb.ChanStatusBorked:
+			return nil, fmt.Errorf("channel balance unavailable: "+
+				"channel %v is quarantined or borked; inspect "+
+				"ListChannels status", channel.FundingOutpoint)
+		case channeldb.ChanStatusDefault:
+			if r.server.btgFundingReorg != nil {
+				if err := r.server.btgFundingReorg.blocked(channel); err != nil {
+					return nil, fmt.Errorf("channel balance unavailable: %w", err)
+				}
+			}
+			openChannels = append(openChannels, channel)
+		}
 	}
 
 	// Encode the number of open channels to the custom data buffer.
@@ -4848,7 +4861,10 @@ func (r *rpcServer) ListChannels(ctx context.Context,
 
 	resp := &lnrpc.ListChannelsResponse{}
 
-	dbChannels, err := r.server.chanStateDB.FetchAllOpenChannels()
+	// FetchAllOpenChannels hides Borked channels because it treats every
+	// non-default status as waiting close. Keep quarantined channels visible
+	// to the operator while retaining the usual pending/closing exclusions.
+	dbChannels, err := r.server.chanStateDB.FetchAllChannels()
 	if err != nil {
 		return nil, err
 	}
@@ -4857,6 +4873,13 @@ func (r *rpcServer) ListChannels(ctx context.Context,
 		len(dbChannels))
 
 	for _, dbChannel := range dbChannels {
+		status := dbChannel.ChanStatus()
+		if dbChannel.IsPending ||
+			(status != channeldb.ChanStatusDefault &&
+				status != channeldb.ChanStatusBorked) {
+
+			continue
+		}
 		nodePub := dbChannel.IdentityPub
 		nodePubBytes := nodePub.SerializeCompressed()
 		chanPoint := dbChannel.FundingOutpoint
@@ -4883,7 +4906,10 @@ func (r *rpcServer) ListChannels(ctx context.Context,
 
 		// Next, we'll determine whether we should add this channel to
 		// our list depending on the type of channels requested to us.
-		isActive := peerOnline && linkActive
+		// A persisted quarantine must never be displayed as active, even
+		// if a concurrent link removal has not completed yet.
+		isActive := status == channeldb.ChanStatusDefault &&
+			peerOnline && linkActive
 		channel, err := createRPCOpenChannel(
 			ctx, r, dbChannel, isActive, in.PeerAliasLookup,
 		)
@@ -8406,6 +8432,7 @@ func (r *rpcServer) CheckMacaroonPermissions(ctx context.Context,
 // complete funding transactions.
 func (r *rpcServer) FundingStateStep(ctx context.Context,
 	in *lnrpc.FundingTransitionMsg) (*lnrpc.FundingStateStepResp, error) {
+	return nil, fmt.Errorf("external channel funding shims are not enabled in the BTG candidate")
 
 	var pendingChanID [32]byte
 	switch {

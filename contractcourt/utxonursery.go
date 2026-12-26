@@ -8,8 +8,10 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/chain"
@@ -202,12 +204,30 @@ type NurseryConfig struct {
 	// transaction to the appropriate network.
 	PublishTransaction func(*wire.MsgTx, string) error
 
+	// BeforePublish durably records a crib timeout transaction before it
+	// can reach the wallet or network. It is required for crib publication.
+	BeforePublish func(*wire.MsgTx) error
+
 	// Store provides access to and modification of the persistent state
 	// maintained about the utxo nursery's incubating outputs.
 	Store NurseryStorer
 
+	// LatchTaggedOutbound immediately suspends new tagged publication when
+	// a disconnect or nursery fault is observed. It must not wait on any
+	// publication lock because nursery callers may hold u.mu.
+	LatchTaggedOutbound func()
+
+	// DrainTaggedOutbound waits for already admitted tagged attempts. The
+	// negative-confirmation watcher calls it before acquiring u.mu.
+	DrainTaggedOutbound func()
+
 	// Sweep sweeps an input back to the wallet.
 	SweepInput func(input.Input, sweep.Params) (chan sweep.Result, error)
+
+	// enableTaggedSweepHandoff stages durable marker creation before the
+	// first Sweeper offer. It is private so the server cannot enable it until
+	// cold restart disposition and tagged publication are qualified.
+	enableTaggedSweepHandoff bool
 
 	// Budget is the configured budget for the nursery.
 	Budget *BudgetConfig
@@ -229,6 +249,9 @@ type UtxoNursery struct {
 
 	mu         sync.Mutex
 	bestHeight uint32
+	// fault is protected by mu. An observed reorg transition failure stops
+	// further class handoffs until a fresh nursery startup reconciles state.
+	fault error
 
 	quit chan struct{}
 	wg   sync.WaitGroup
@@ -240,6 +263,27 @@ func NewUtxoNursery(cfg *NurseryConfig) *UtxoNursery {
 	return &UtxoNursery{
 		cfg:  cfg,
 		quit: make(chan struct{}),
+	}
+}
+
+// setFault records a nursery fault while u.mu is held and immediately
+// suspends new tagged publication without waiting for active sends.
+func (u *UtxoNursery) setFault(err error) {
+	u.latchTaggedOutbound()
+	u.fault = err
+}
+
+func (u *UtxoNursery) latchTaggedOutbound() {
+	if u.cfg.LatchTaggedOutbound != nil {
+		u.cfg.LatchTaggedOutbound()
+	}
+}
+
+// drainTaggedOutbound must be called without u.mu. A tagged publication
+// callback holds the store offer lock and may wait for its Core RPC.
+func (u *UtxoNursery) drainTaggedOutbound() {
+	if u.cfg.DrainTaggedOutbound != nil {
+		u.cfg.DrainTaggedOutbound()
 	}
 }
 
@@ -348,6 +392,13 @@ func (u *UtxoNursery) Start() error {
 	// TODO(conner): check if any fully closed channels can be removed from
 	// utxn.
 
+	// A stored kindergarten height can refer to a block disconnected while
+	// this nursery was offline. Reconcile it before replaying due heights,
+	// which would otherwise hand an immature output to the sweeper.
+	if err := u.reconcileKindergarten(bestHash, uint32(bestHeight)); err != nil {
+		return fmt.Errorf("reconcile nursery confirmations: %w", err)
+	}
+
 	// 2. Restart spend ntfns for any preschool outputs, which are waiting
 	// for the force closed commitment txn to confirm, or any second-layer
 	// HTLC success transactions.
@@ -381,6 +432,242 @@ func (u *UtxoNursery) Start() error {
 	u.wg.Add(1)
 	go u.incubator(newBlockChan)
 
+	return nil
+}
+
+// reconcileKindergarten verifies that every persisted kindergarten output is
+// still in its recorded canonical block before startup replays height classes.
+// A disconnected preschool-derived output is parked in preschool so its
+// confirmation subscription can rediscover a replacement height. A timeout
+// output cannot be demoted with this transition, so it fails startup closed.
+// If the best block changes during the scan, the caller must retry startup
+// against a stable chain view.
+func (u *UtxoNursery) reconcileKindergarten(bestHash *chainhash.Hash,
+	bestHeight uint32) error {
+
+	if bestHash == nil {
+		return fmt.Errorf("nil nursery best block hash")
+	}
+	channels, err := u.cfg.Store.ListChannels()
+	if err != nil {
+		return err
+	}
+
+	type kindergartenOutput struct {
+		chanPoint wire.OutPoint
+		kid       kidOutput
+	}
+	var outputs []kindergartenOutput
+	for _, chanPoint := range channels {
+		chanPoint := chanPoint
+		var channelOutputs []kindergartenOutput
+		err := u.cfg.Store.ForChanOutputs(
+			&chanPoint, func(key, value []byte) error {
+				if !bytes.HasPrefix(key, kndrPrefix) {
+					return nil
+				}
+				var kid kidOutput
+				if err := kid.Decode(bytes.NewReader(value)); err != nil {
+					return err
+				}
+				expectedKey, err := prefixOutputKey(
+					kndrPrefix, kid.OutPoint(),
+				)
+				if err != nil {
+					return err
+				}
+				if *kid.OriginChanPoint() != chanPoint ||
+					!bytes.Equal(key, expectedKey) ||
+					kid.ConfHeight() == 0 ||
+					kid.signDesc.Output == nil {
+
+					return fmt.Errorf("invalid kindergarten output %v",
+						kid.OutPoint())
+				}
+				channelOutputs = append(channelOutputs, kindergartenOutput{
+					chanPoint: chanPoint,
+					kid:       kid,
+				})
+				return nil
+			}, func() { channelOutputs = nil },
+		)
+		if err != nil {
+			return err
+		}
+		outputs = append(outputs, channelOutputs...)
+	}
+
+	blocks := make(map[uint32]*wire.MsgBlock)
+	var disconnected []kindergartenOutput
+	for _, output := range outputs {
+		kid := &output.kid
+		confHeight := kid.ConfHeight()
+		confirmed := false
+		if confHeight <= bestHeight {
+			block, ok := blocks[confHeight]
+			if !ok {
+				blockHash, err := u.cfg.ChainIO.GetBlockHash(
+					int64(confHeight),
+				)
+				if err != nil {
+					return err
+				}
+				if blockHash == nil {
+					return fmt.Errorf("nil block hash at %d",
+						confHeight)
+				}
+				block, err = u.cfg.ChainIO.GetBlock(blockHash)
+				if err != nil {
+					return err
+				}
+				if block == nil || block.BlockHash() != *blockHash {
+					return fmt.Errorf("invalid block at %d",
+						confHeight)
+				}
+				blocks[confHeight] = block
+			}
+			confirmed, err = nurseryKidInBlock(kid, block)
+			if err != nil {
+				return err
+			}
+		}
+		if confirmed {
+			continue
+		}
+		disconnected = append(disconnected, output)
+	}
+
+	checkTip := func() error {
+		currentHash, currentHeight, err := u.cfg.ChainIO.GetBestBlock()
+		if err != nil {
+			return err
+		}
+		if currentHash == nil || *currentHash != *bestHash ||
+			currentHeight != int32(bestHeight) {
+
+			return fmt.Errorf("chain tip changed during nursery reconciliation")
+		}
+		return nil
+	}
+	if err := checkTip(); err != nil {
+		return err
+	}
+
+	// Complete all chain reads before touching the store. A later backend
+	// error must not leave only part of the checked batch demoted. A tip
+	// change during a store transition still fails startup closed; parked
+	// outputs can be rediscovered by the notifier on the next startup.
+	for _, output := range disconnected {
+		if err := checkTip(); err != nil {
+			return err
+		}
+		outpoint := output.kid.OutPoint()
+		err := u.cfg.Store.RevertKinderToPreschool(
+			&output.chanPoint, &outpoint,
+		)
+		if err != nil {
+			return fmt.Errorf("revert disconnected output %v: %w",
+				outpoint, err)
+		}
+	}
+	return checkTip()
+}
+
+// nurseryKidInBlock checks the exact txid, vout, value and script used for a
+// persisted kindergarten output. Absence of the transaction is a possible
+// reorg; a present transaction with a mismatched output is invalid state.
+func nurseryKidInBlock(kid *kidOutput, block *wire.MsgBlock) (bool, error) {
+	if block == nil || kid.signDesc.Output == nil {
+		return false, fmt.Errorf("missing block or output for nursery kid %v",
+			kid.OutPoint())
+	}
+	outpoint := kid.OutPoint()
+	for _, tx := range block.Transactions {
+		if tx.TxHash() != outpoint.Hash {
+			continue
+		}
+		if int(outpoint.Index) >= len(tx.TxOut) {
+			return false, fmt.Errorf("missing confirmed output %v",
+				outpoint)
+		}
+		txOut := tx.TxOut[outpoint.Index]
+		if txOut == nil ||
+			txOut.Value != kid.signDesc.Output.Value ||
+			!bytes.Equal(txOut.PkScript, kid.signDesc.Output.PkScript) {
+
+			return false, fmt.Errorf("confirmed output %v mismatch",
+				outpoint)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// validateClassConfirmations checks an entire due class before any kid in it
+// is handed to Sweeper. A missed negative confirmation or uncertain backend
+// state must stop all new offers, including those in the same height class.
+// This cannot lock Core's tip after the final read or cancel an older offer.
+func (u *UtxoNursery) validateClassConfirmations(classHeight uint32,
+	kids []kidOutput) error {
+
+	bestHash, bestHeight, err := u.cfg.ChainIO.GetBestBlock()
+	if err != nil {
+		return err
+	}
+	if bestHash == nil || bestHeight < 0 ||
+		uint32(bestHeight) < classHeight {
+
+		return fmt.Errorf("nursery chain tip is behind class %d",
+			classHeight)
+	}
+	blocks := make(map[uint32]*wire.MsgBlock)
+	for i := range kids {
+		kid := &kids[i]
+		confHeight := kid.ConfHeight()
+		if confHeight == 0 || confHeight > uint32(bestHeight) {
+			return fmt.Errorf("invalid confirmation height for %v",
+				kid.OutPoint())
+		}
+		block, ok := blocks[confHeight]
+		if !ok {
+			blockHash, err := u.cfg.ChainIO.GetBlockHash(
+				int64(confHeight),
+			)
+			if err != nil {
+				return err
+			}
+			if blockHash == nil {
+				return fmt.Errorf("nil block hash at %d",
+					confHeight)
+			}
+			block, err = u.cfg.ChainIO.GetBlock(blockHash)
+			if err != nil {
+				return err
+			}
+			if block == nil || block.BlockHash() != *blockHash {
+				return fmt.Errorf("invalid block at %d",
+					confHeight)
+			}
+			blocks[confHeight] = block
+		}
+		included, err := nurseryKidInBlock(kid, block)
+		if err != nil {
+			return err
+		}
+		if !included {
+			return fmt.Errorf("nursery output %v is not canonical at %d",
+				kid.OutPoint(), confHeight)
+		}
+	}
+	currentHash, currentHeight, err := u.cfg.ChainIO.GetBestBlock()
+	if err != nil {
+		return err
+	}
+	if currentHash == nil || *currentHash != *bestHash ||
+		currentHeight != bestHeight {
+
+		return fmt.Errorf("chain tip changed before nursery sweep handoff")
+	}
 	return nil
 }
 
@@ -900,6 +1187,9 @@ func (u *UtxoNursery) graduateClass(classHeight uint32) error {
 	// Record this height as the nursery's current best height.
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.fault != nil {
+		return u.fault
+	}
 
 	// Fetch all information about the crib and kindergarten outputs at
 	// this height.
@@ -912,6 +1202,21 @@ func (u *UtxoNursery) graduateClass(classHeight uint32) error {
 
 	utxnLog.Debugf("Attempting to graduate height=%v: num_kids=%v, "+
 		"num_babies=%v", classHeight, len(kgtnOutputs), len(cribOutputs))
+	if len(kgtnOutputs) > 0 {
+		if u.cfg.enableTaggedSweepHandoff &&
+			(u.cfg.ChainIO == nil || u.cfg.SweepInput == nil) {
+
+			u.setFault(ErrSweepOfferUnresolved)
+			return u.fault
+		}
+		if err := u.validateClassConfirmations(
+			classHeight, kgtnOutputs,
+		); err != nil {
+			u.setFault(fmt.Errorf("nursery pre-sweep check failed: %w",
+				err))
+			return u.fault
+		}
+	}
 
 	// Offer the outputs to the sweeper and set up notifications that will
 	// transition the swept kindergarten outputs and cltvCrib into graduated
@@ -983,13 +1288,52 @@ func (u *UtxoNursery) sweepMatureOutputs(classHeight uint32,
 
 		// Calculate the deadline height and budget for this output.
 		deadline, budget := u.decideDeadlineAndBudget(local)
-
-		resultChan, err := u.cfg.SweepInput(&local, sweep.Params{
+		params := sweep.Params{
 			DeadlineHeight: deadline,
 			Budget:         budget,
-		})
-		if err != nil {
-			return err
+		}
+		var admission sweep.NurseryAdmission
+		if u.cfg.enableTaggedSweepHandoff {
+			confBlock, err := u.cfg.ChainIO.GetBlockHash(
+				int64(local.ConfHeight()),
+			)
+			if err != nil || confBlock == nil ||
+				*confBlock == (chainhash.Hash{}) {
+				u.setFault(fmt.Errorf("nursery offer block unavailable: %w",
+					errors.Join(err, ErrSweepOfferUnresolved)))
+				return u.fault
+			}
+			marker, err := u.cfg.Store.CreateSweepOffer(
+				&local, *confBlock,
+			)
+			if err != nil {
+				u.setFault(fmt.Errorf("nursery offer failed: %w", err))
+				return u.fault
+			}
+			admission = sweep.NurseryAdmission{
+				OutPoint:   marker.OutPoint,
+				Generation: marker.Generation,
+				Token:      marker.AdmissionToken,
+			}
+			params.NurseryGeneration = fn.Some(admission.Generation)
+			params.AdmissionToken = fn.Some(admission.Token)
+		}
+
+		resultChan, err := u.cfg.SweepInput(&local, params)
+		if err != nil || resultChan == nil {
+			if u.cfg.enableTaggedSweepHandoff {
+				revokeErr := u.cfg.Store.RevokeSweepOfferAdmission(
+					admission,
+				)
+				u.setFault(fmt.Errorf("tagged nursery handoff failed: %w",
+					errors.Join(err, revokeErr,
+						ErrSweepOfferUnresolved)))
+				return u.fault
+			}
+			if err != nil {
+				return err
+			}
+			return ErrSweepOfferUnresolved
 		}
 		u.wg.Add(1)
 		go u.waitForSweepConf(classHeight, &local, resultChan)
@@ -1042,6 +1386,12 @@ func (u *UtxoNursery) waitForSweepConf(classHeight uint32,
 
 	// Mark the confirmed kindergarten output as graduated.
 	if err := u.cfg.Store.GraduateKinder(classHeight, output); err != nil {
+		if errors.Is(err, ErrStaleNurserySweep) {
+			utxnLog.Warnf("Ignoring stale sweep result for %v at %d",
+				output.OutPoint(), classHeight)
+			return
+		}
+		u.setFault(fmt.Errorf("nursery graduation failed: %w", err))
 		utxnLog.Errorf("Unable to graduate kindergarten output %v: %v",
 			output.OutPoint(), err)
 		return
@@ -1070,8 +1420,17 @@ func (u *UtxoNursery) sweepCribOutput(classHeight uint32, baby *babyOutput) erro
 
 	// We'll now broadcast the HTLC transaction, then wait for it to be
 	// confirmed before transitioning it to kindergarten.
+	if u.cfg.BeforePublish == nil {
+		return fmt.Errorf("nursery crib prepublication recorder is absent")
+	}
+	// The callback receives its own copy. Neither it nor another holder of
+	// the stored baby transaction can change the bytes handed to the wallet.
+	timeoutTx := baby.timeoutTx.Copy()
+	if err := u.cfg.BeforePublish(timeoutTx.Copy()); err != nil {
+		return fmt.Errorf("record nursery crib publish intent: %w", err)
+	}
 	label := labels.MakeLabel(labels.LabelTypeSweepTransaction, nil)
-	err := u.cfg.PublishTransaction(baby.timeoutTx, label)
+	err := u.cfg.PublishTransaction(timeoutTx, label)
 
 	// Continue when the transaction does not meet mempool fee or
 	// replacement requirements. The transaction is rebroadcast in the
@@ -1197,57 +1556,138 @@ func (u *UtxoNursery) registerPreschoolConf(kid *kidOutput, heightHint uint32) e
 		"confirmation notification.", outputType, kid.OutPoint())
 
 	u.wg.Add(1)
-	go u.waitForPreschoolConf(kid, confChan)
+	go u.waitForPreschoolConf(kid, confChan, heightHint)
 
 	return nil
 }
 
-// waitForPreschoolConf is intended to be run as a goroutine that will wait until
-// a channel force close commitment transaction, or a second layer HTLC success
-// transaction has been included in a confirmed block. Once the transaction has
-// been confirmed (as reported by the Chain Notifier), waitForPreschoolConf
-// will delete the output from the "preschool" database bucket and atomically
-// add it to the "kindergarten" database bucket.  This is the second step in
-// the output incubation process.
+// waitForPreschoolConf follows a preschool-derived output through confirmation
+// and a possible disconnect. After a negative confirmation it parks the output
+// and registers afresh, so a replacement confirmation is discovered even when
+// positive and negative events on separate channels were selected out of
+// order. It retains the subscription until the notifier's reorg safety depth.
 func (u *UtxoNursery) waitForPreschoolConf(kid *kidOutput,
-	confChan *chainntnfs.ConfirmationEvent) {
+	confChan *chainntnfs.ConfirmationEvent, heightHint uint32) {
 
 	defer u.wg.Done()
+	if confChan.Cancel != nil {
+		defer confChan.Cancel()
+	}
 
-	select {
-	case txConfirmation, ok := <-confChan.Confirmed:
-		if !ok {
-			utxnLog.Errorf("Notification chan "+
-				"closed, can't advance output %v",
-				kid.OutPoint())
+	for {
+		select {
+		case confirmation, ok := <-confChan.Confirmed:
+			if !ok {
+				return
+			}
+			if confirmation == nil {
+				utxnLog.Errorf("Nil confirmation for output %v",
+					kid.OutPoint())
+				return
+			}
+
+			u.mu.Lock()
+			if oldHeight := kid.ConfHeight(); oldHeight != 0 &&
+				oldHeight != confirmation.BlockHeight {
+
+				// A replacement height is another observed reorg. Latch
+				// now, then release u.mu before draining any publish
+				// callback that holds the store offer lock.
+				u.latchTaggedOutbound()
+				u.mu.Unlock()
+				u.drainTaggedOutbound()
+				u.mu.Lock()
+			}
+			if oldHeight := kid.ConfHeight(); oldHeight != 0 {
+				if oldHeight == confirmation.BlockHeight {
+					u.mu.Unlock()
+					continue
+				}
+				outpoint := kid.OutPoint()
+				err := u.cfg.Store.RevertKinderToPreschool(
+					kid.OriginChanPoint(), &outpoint,
+				)
+				if err != nil {
+					u.setFault(fmt.Errorf("nursery rebind failed: %w", err))
+					u.mu.Unlock()
+					utxnLog.Errorf("Unable to rebind nursery output %v: %v",
+						outpoint, err)
+					return
+				}
+			}
+			kid.SetConfHeight(confirmation.BlockHeight)
+			bestHeight := atomic.LoadUint32(&u.bestHeight)
+			err := u.cfg.Store.PreschoolToKinder(kid, bestHeight)
+			if err != nil {
+				u.setFault(fmt.Errorf("nursery promotion failed: %w", err))
+			}
+			u.mu.Unlock()
+			if err != nil {
+				utxnLog.Errorf("Unable to promote nursery output %v: %v",
+					kid.OutPoint(), err)
+				return
+			}
+
+		case _, ok := <-confChan.NegativeConf:
+			if !ok {
+				return
+			}
+			// Stop new tagged sends before waiting for u.mu. Drain is
+			// finished before rollback takes u.mu and then offerMu.
+			u.latchTaggedOutbound()
+			u.drainTaggedOutbound()
+			u.mu.Lock()
+			outpoint := kid.OutPoint()
+			err := u.cfg.Store.RevertKinderToPreschool(
+				kid.OriginChanPoint(), &outpoint,
+			)
+			if err == nil {
+				kid.SetConfHeight(0)
+			} else {
+				u.setFault(fmt.Errorf("nursery reorg rollback failed: %w",
+					err))
+			}
+			u.mu.Unlock()
+			if err != nil {
+				utxnLog.Errorf("Unable to park disconnected nursery "+
+					"output %v: %v", outpoint, err)
+				return
+			}
+			u.retryPreschoolConf(kid, heightHint)
+			return
+
+		case <-confChan.Done:
+			return
+
+		case <-u.quit:
 			return
 		}
-
-		kid.SetConfHeight(txConfirmation.BlockHeight)
-
-	case <-u.quit:
-		return
 	}
+}
 
-	u.mu.Lock()
-	defer u.mu.Unlock()
-
-	// TODO(conner): add retry utxnLogic?
-
-	var outputType string
-	if kid.isHtlc {
-		outputType = "HTLC"
-	} else {
-		outputType = "Commitment"
-	}
-
-	bestHeight := atomic.LoadUint32(&u.bestHeight)
-	err := u.cfg.Store.PreschoolToKinder(kid, bestHeight)
-	if err != nil {
-		utxnLog.Errorf("Unable to move %v output "+
-			"from preschool to kindergarten bucket: %v",
-			outputType, err)
-		return
+// retryPreschoolConf keeps a disconnected output parked until its notifier
+// subscription can be restored or the nursery stops. No height class can
+// offer a parked output while registration is unavailable.
+func (u *UtxoNursery) retryPreschoolConf(kid *kidOutput, heightHint uint32) {
+	for {
+		select {
+		case <-u.quit:
+			return
+		default:
+		}
+		if err := u.registerPreschoolConf(kid, heightHint); err == nil {
+			return
+		} else {
+			utxnLog.Errorf("Unable to resubscribe nursery output %v: %v",
+				kid.OutPoint(), err)
+		}
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-timer.C:
+		case <-u.quit:
+			timer.Stop()
+			return
+		}
 	}
 }
 

@@ -58,6 +58,15 @@ type BitcoindNotifier struct {
 
 	bestBlock chainntnfs.BlockEpoch
 
+	// BTG funding-location admission must be latched before a reorg rewind
+	// can be hidden by the next connected-block notification. These hooks
+	// are installed before Start and must not perform RPC or blocking work.
+	btgRewindHook        func(int32)
+	btgResolveHook       func(int32, bool)
+	btgConnectedHook     func()
+	btgRewindFailureHook func(error)
+	btgFailureHook       func(error)
+
 	// blockCache is a LRU block cache.
 	blockCache *blockcache.BlockCache
 
@@ -85,6 +94,30 @@ var _ chainntnfs.ChainNotifier = (*BitcoindNotifier)(nil)
 // Ensure BitcoindNotifier implements the MempoolWatcher interface at compile
 // time.
 var _ chainntnfs.MempoolWatcher = (*BitcoindNotifier)(nil)
+
+// SetBTGReorgHooks installs lightweight callbacks for the Core-backed BTG
+// funding-location guard. A rewind height of -1 means the common ancestor is
+// not yet known, so the caller must conservatively suspend all ordinary
+// confirmed channels. Hooks must be installed before the notifier starts.
+func (b *BitcoindNotifier) SetBTGReorgHooks(rewind func(int32),
+	resolved func(int32, bool), connected func(), rewindFailed func(error),
+	failed func(error)) error {
+
+	if b.Started() {
+		return errors.New("BTG reorg hooks must be set before notifier start")
+	}
+	if rewind == nil || resolved == nil || connected == nil ||
+		rewindFailed == nil || failed == nil {
+
+		return errors.New("BTG reorg hooks must be non-nil")
+	}
+	b.btgRewindHook = rewind
+	b.btgResolveHook = resolved
+	b.btgConnectedHook = connected
+	b.btgRewindFailureHook = rewindFailed
+	b.btgFailureHook = failed
+	return nil
+}
 
 // New returns a new BitcoindNotifier instance. This function assumes the
 // bitcoind node detailed in the passed configuration is already running, and
@@ -400,15 +433,45 @@ out:
 				if err != nil {
 					chainntnfs.Log.Errorf("Unable to fetch "+
 						"block header: %v", err)
+					if b.btgFailureHook != nil {
+						b.btgFailureHook(err)
+					}
 					continue
 				}
 
 				if blockHeader.PrevBlock != *b.bestBlock.Hash {
+					// The common ancestor is unknown until the missed
+					// blocks are reconciled. Stop new BTG adds now.
+					if b.btgRewindHook != nil {
+						b.btgRewindHook(-1)
+					}
+					// HandleMissedBlocks looks up our old best height
+					// on Core's new chain. During a deep disconnect,
+					// Core can still be below that height; the lookup
+					// would fail before any rewind. Keep admission
+					// latched and retry on a later connected block.
+					_, coreHeight, err := b.chainConn.GetBestBlock()
+					if err != nil {
+						chainntnfs.Log.Errorf("Unable to get Core "+
+							"best block during catchup: %v", err)
+						if b.btgRewindFailureHook != nil {
+							b.btgRewindFailureHook(err)
+						}
+						continue
+					}
+					if coreHeight < b.bestBlock.Height {
+						chainntnfs.Log.Infof("Waiting for Core height "+
+							"%d to reach notifier height %d "+
+							"before missed-block rewind",
+							coreHeight, b.bestBlock.Height)
+						continue
+					}
 					// Handle the case where the notifier
 					// missed some blocks from its chain
 					// backend.
 					chainntnfs.Log.Infof("Missed blocks, " +
 						"attempting to catch up")
+					priorHeight := b.bestBlock.Height
 					newBestBlock, missedBlocks, err :=
 						chainntnfs.HandleMissedBlocks(
 							b.chainConn,
@@ -422,13 +485,25 @@ out:
 						// a catch up partially completed.
 						b.bestBlock = newBestBlock
 						chainntnfs.Log.Error(err)
+						if b.btgFailureHook != nil {
+							b.btgFailureHook(err)
+						}
 						continue
+					}
+					if b.btgResolveHook != nil {
+						b.btgResolveHook(
+							newBestBlock.Height,
+							newBestBlock.Height < priorHeight,
+						)
 					}
 
 					for _, block := range missedBlocks {
 						err := b.handleBlockConnected(block)
 						if err != nil {
 							chainntnfs.Log.Error(err)
+							if b.btgFailureHook != nil {
+								b.btgFailureHook(err)
+							}
 							continue out
 						}
 					}
@@ -441,11 +516,19 @@ out:
 				}
 				if err := b.handleBlockConnected(newBlock); err != nil {
 					chainntnfs.Log.Error(err)
+					if b.btgFailureHook != nil {
+						b.btgFailureHook(err)
+					}
+				} else if b.btgConnectedHook != nil {
+					b.btgConnectedHook()
 				}
 
 				continue
 
 			case chain.BlockDisconnected:
+				if b.btgRewindHook != nil {
+					b.btgRewindHook(item.Height - 1)
+				}
 				if item.Height != b.bestBlock.Height {
 					chainntnfs.Log.Infof("Missed disconnected" +
 						"blocks, attempting to catch up")
@@ -459,6 +542,9 @@ out:
 					chainntnfs.Log.Errorf("Unable to rewind chain "+
 						"from height %d to height %d: %v",
 						b.bestBlock.Height, item.Height-1, err)
+					if b.btgRewindFailureHook != nil {
+						b.btgRewindFailureHook(err)
+					}
 				}
 
 				// Set the bestBlock here in case a chain

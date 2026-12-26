@@ -103,6 +103,63 @@ func TestNewBudgetInputSet(t *testing.T) {
 	rt.NotNil(set)
 }
 
+// TestNurseryAdmissionsInMixedBatch verifies that an offer identity survives
+// batching with ordinary inputs and that an ambiguous handoff fails closed.
+func TestNurseryAdmissionsInMixedBatch(t *testing.T) {
+	registered := createP2WKHInput(1000)
+	ordinary := createP2WKHInput(1000)
+	generation := chainhash.Hash{1}
+	token := chainhash.Hash{2}
+	set, err := NewBudgetInputSet([]SweeperInput{
+		{
+			Input: registered,
+			params: Params{
+				NurseryGeneration: fn.Some(generation),
+				AdmissionToken:    fn.Some(token),
+			},
+			admissionToken: fn.Some(token),
+		},
+		{Input: ordinary},
+	}, testHeight, fn.None[AuxSweeper]())
+	require.NoError(t, err)
+
+	admissions, err := set.NurseryAdmissions()
+	require.NoError(t, err)
+	require.Equal(t, []NurseryAdmission{{
+		OutPoint:   registered.OutPoint(),
+		Generation: generation,
+		Token:      token,
+	}}, admissions)
+
+	// Funding an extra output from the wallet must neither drop the
+	// tagged input nor give the wallet input a nursery identity.
+	set.extraBudget = 3_000
+	require.True(t, set.NeedWalletInput())
+	wallet := &MockWallet{}
+	defer wallet.AssertExpectations(t)
+	wallet.On(
+		"ListUnspentWitnessFromDefaultAccount",
+		int32(1), int32(math.MaxInt32),
+	).Return(newP2WKHUtxos(1, 5_000, 10), nil).Once()
+	require.NoError(t, set.AddWalletInputs(wallet, chainfee.FeePerKwFloor))
+	require.Len(t, set.Inputs(), 3)
+	require.False(t, set.NeedWalletInput())
+	after, err := set.NurseryAdmissions()
+	require.NoError(t, err)
+	require.Equal(t, admissions, after)
+
+	set.inputs[0].withdrawAmbiguous = true
+	_, err = set.NurseryAdmissions()
+	require.ErrorContains(t, err, "uncertain nursery admission")
+	set.inputs[0].withdrawAmbiguous = false
+	set.inputs[0].params.AdmissionToken = fn.Some(chainhash.Hash{3})
+	_, err = set.NurseryAdmissions()
+	require.ErrorContains(t, err, "uncertain nursery admission")
+	set.inputs[0].params.NurseryGeneration = fn.None[chainhash.Hash]()
+	_, err = set.NurseryAdmissions()
+	require.ErrorContains(t, err, "admission without generation")
+}
+
 // TestBudgetInputSetAddInput checks that `addInput` correctly updates the
 // budget of the input set.
 func TestBudgetInputSetAddInput(t *testing.T) {

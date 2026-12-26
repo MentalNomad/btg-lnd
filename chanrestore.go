@@ -11,7 +11,6 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/lightningnetwork/lnd/chanbackup"
 	"github.com/lightningnetwork/lnd/channeldb"
-	"github.com/lightningnetwork/lnd/contractcourt"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/shachain"
@@ -39,7 +38,15 @@ type chanDBRestorer struct {
 
 	secretKeys keychain.SecretKeyRing
 
-	chainArb *contractcourt.ChainArbitrator
+	chainArb restoredChannelWatcher
+}
+
+// restoredChannelWatcher is the chain arbitrator boundary used after channel
+// shells have been persisted. Keeping this boundary small lets recovery tests
+// verify watcher registration and blockbeat dispatch without a live chain.
+type restoredChannelWatcher interface {
+	WatchNewChannel(*channeldb.OpenChannel) error
+	RedispatchBlockbeat([]wire.OutPoint)
 }
 
 // openChannelShell maps the static channel back up into an open channel
@@ -178,7 +185,7 @@ func (c *chanDBRestorer) openChannelShell(backup chanbackup.Single) (
 		chanType |= channeldb.TaprootFinalBit
 
 	default:
-		return nil, fmt.Errorf("unknown Single version: %w", err)
+		return nil, fmt.Errorf("unknown Single version: %v", backup.Version)
 	}
 
 	ltndLog.Infof("SCB Recovery: created channel shell for ChannelPoint"+
@@ -214,6 +221,10 @@ func (c *chanDBRestorer) openChannelShell(backup chanbackup.Single) (
 //
 // NOTE: Part of the chanbackup.ChannelRestorer interface.
 func (c *chanDBRestorer) RestoreChansFromSingles(backups ...chanbackup.Single) error {
+	if len(backups) == 0 {
+		return nil
+	}
+
 	channelShells := make([]*channeldb.ChannelShell, 0, len(backups))
 	firstChanHeight := uint32(math.MaxUint32)
 	for _, backup := range backups {

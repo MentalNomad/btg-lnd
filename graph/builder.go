@@ -1,14 +1,17 @@
 package graph
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/lightningnetwork/lnd/batch"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -142,6 +145,10 @@ type Builder struct {
 	// announcements over a window of defaultStatInterval.
 	stats *builderStats
 
+	// disconnectedLocalEdges mirrors the durable local v1 recovery journal
+	// until the exact funding output is verified on the replacement chain.
+	disconnectedLocalEdges map[uint64]*disconnectedLocalEdge
+
 	quit chan struct{}
 	wg   sync.WaitGroup
 }
@@ -158,10 +165,11 @@ func NewBuilder(cfg *Config) (*Builder, error) {
 		v1Graph: graphdb.NewVersionedGraph(
 			cfg.Graph, lnwire.GossipVersion1,
 		),
-		channelEdgeMtx: multimutex.NewMutex[uint64](),
-		statTicker:     ticker.New(defaultStatInterval),
-		stats:          new(builderStats),
-		quit:           make(chan struct{}),
+		channelEdgeMtx:         multimutex.NewMutex[uint64](),
+		statTicker:             ticker.New(defaultStatInterval),
+		stats:                  new(builderStats),
+		disconnectedLocalEdges: make(map[uint64]*disconnectedLocalEdge),
+		quit:                   make(chan struct{}),
 	}, nil
 }
 
@@ -202,12 +210,21 @@ func (b *Builder) Start() error {
 			return err
 		}
 	}
+	b.bestHeight.Store(uint32(bestHeight))
+	if err := b.loadPendingLocalEdges(); err != nil {
+		return err
+	}
 
 	// If AssumeChannelValid is present, then we won't rely on pruning
 	// channels from the graph based on their spentness, but whether they
 	// are considered zombies or not. We will start zombie pruning after a
 	// small delay, to avoid slowing down startup of lnd.
 	if b.cfg.AssumeChannelValid { //nolint:nestif
+		if err := b.restorePendingAtBest(
+			bestHash, uint32(bestHeight),
+		); err != nil {
+			return err
+		}
 		time.AfterFunc(b.cfg.FirstTimePruneDelay, func() {
 			select {
 			case <-b.quit:
@@ -350,48 +367,64 @@ func (b *Builder) syncGraphWithChain() error {
 	// entails it's being created for the first time and hasn't seen any
 	// block or created channels.
 	case pruneHeight == 0 || pruneHash == nil:
-		return nil
+		return b.restorePendingAtBest(bestHash, uint32(bestHeight))
 
 	// If the block hashes and heights match exactly, then we don't need to
 	// prune the channel graph as we're already fully in sync.
 	case bestHash.IsEqual(pruneHash) && uint32(bestHeight) == pruneHeight:
-		return nil
-	}
-
-	// If the main chain blockhash at prune height is different from the
-	// prune hash, this might indicate the database is on a stale branch.
-	mainBlockHash, err := b.cfg.Chain.GetBlockHash(int64(pruneHeight))
-	if err != nil {
-		return err
+		return b.restorePendingAtBest(bestHash, uint32(bestHeight))
 	}
 
 	// While we are on a stale branch of the chain, walk backwards to find
-	// first common block.
-	for !pruneHash.IsEqual(mainBlockHash) {
+	// first common block. The backend can be shorter than the saved graph
+	// tip, so don't request a canonical hash above its current best height.
+	var scanFrom uint32
+	var exhaustedPruneLog bool
+rewind:
+	for {
+		if pruneHeight <= uint32(bestHeight) {
+			mainBlockHash, err := b.cfg.Chain.GetBlockHash(
+				int64(pruneHeight),
+			)
+			if err != nil {
+				return err
+			}
+			if pruneHash.IsEqual(mainBlockHash) {
+				break
+			}
+		}
 		log.Infof("channel graph is stale. Disconnecting block %v "+
 			"(hash=%v)", pruneHeight, pruneHash)
 		// Prune the graph for every channel that was opened at height
-		// >= pruneHeight.
+		// >= pruneHeight. The store journals local edges and policies in
+		// the same transaction as their deletion.
 		_, err := b.cfg.Graph.DisconnectBlockAtHeight(
-			context.TODO(), pruneHeight,
+			context.TODO(), pruneHeight, b.cfg.SelfNode,
 		)
 		if err != nil {
 			return err
 		}
+		if err := b.loadPendingLocalEdges(); err != nil {
+			return err
+		}
 
+		disconnectedHeight := pruneHeight
 		pruneHash, pruneHeight, err = b.cfg.Graph.PruneTip(
 			context.TODO(),
 		)
 		switch {
-		// If at this point the graph has never been pruned, we can exit
-		// as this entails we are back to the point where it hasn't seen
-		// any block or created channels, alas there's nothing left to
-		// prune.
+		// The prune log can be exhausted. Continue scanning from the
+		// first disconnected height so retained older edges still see
+		// all replacement-chain spends before local edges are restored.
 		case errors.Is(err, graphdb.ErrGraphNeverPruned):
-			return nil
+			scanFrom = disconnectedHeight
+			exhaustedPruneLog = true
+			break rewind
 
 		case errors.Is(err, graphdb.ErrGraphNotFound):
-			return nil
+			scanFrom = disconnectedHeight
+			exhaustedPruneLog = true
+			break rewind
 
 		case err != nil:
 			return err
@@ -399,23 +432,19 @@ func (b *Builder) syncGraphWithChain() error {
 		default:
 		}
 
-		mainBlockHash, err = b.cfg.Chain.GetBlockHash(
-			int64(pruneHeight),
-		)
-		if err != nil {
-			return err
-		}
+	}
+	if !exhaustedPruneLog {
+		scanFrom = pruneHeight + 1
 	}
 
-	log.Infof("Syncing channel graph from height=%v (hash=%v) to "+
-		"height=%v (hash=%v)", pruneHeight, pruneHash, bestHeight,
-		bestHash)
+	log.Infof("Syncing channel graph from height=%v to "+
+		"height=%v (hash=%v)", scanFrom, bestHeight, bestHash)
 
 	// If we're not yet caught up, then we'll walk forward in the chain
 	// pruning the channel graph with each new block that hasn't yet been
 	// consumed by the channel graph.
 	var spentOutputs []*wire.OutPoint
-	for nextHeight := pruneHeight + 1; nextHeight <= uint32(bestHeight); nextHeight++ { //nolint:ll
+	for nextHeight := scanFrom; nextHeight <= uint32(bestHeight); nextHeight++ { //nolint:ll
 		// Break out of the rescan early if a shutdown has been
 		// requested, otherwise long rescans will block the daemon from
 		// shutting down promptly.
@@ -463,7 +492,13 @@ func (b *Builder) syncGraphWithChain() error {
 	log.Infof("Graph pruning complete: %v channels were closed since "+
 		"height %v", len(closedChans), pruneHeight)
 
-	return nil
+	// Re-inclusion on the replacement branch can preserve a local channel
+	// even though its old funding block was disconnected while we were down.
+	// The same canonical output and unspent checks as the live path apply.
+	return b.restoreDisconnectedLocalEdges(&chainview.FilteredBlock{
+		Hash:   *bestHash,
+		Height: uint32(bestHeight),
+	})
 }
 
 // isTimestampStale returns true if the given freshness timestamp is considered
@@ -732,14 +767,19 @@ func (b *Builder) networkHandler() {
 			blockHeight := chainUpdate.Height
 			b.bestHeight.Store(blockHeight - 1)
 
-			// Update the channel graph to reflect that this block
-			// was disconnected.
+			// The store atomically retains local edges before deleting
+			// them. A failed journal transaction cannot remove them.
 			_, err := b.cfg.Graph.DisconnectBlockAtHeight(
-				context.TODO(), blockHeight,
+				context.TODO(), blockHeight, b.cfg.SelfNode,
 			)
 			if err != nil {
 				log.Errorf("unable to prune graph with stale "+
 					"block: %v", err)
+				continue
+			}
+			if err := b.loadPendingLocalEdges(); err != nil {
+				log.Errorf("unable to load pending local edges: %v",
+					err)
 				continue
 			}
 
@@ -920,7 +960,270 @@ func (b *Builder) updateGraphWithClosedChannels(
 	log.Infof("Block %v (height=%v) closed %v channels", chainUpdate.Hash,
 		blockHeight, len(chansClosed))
 
+	if err := b.restoreDisconnectedLocalEdges(chainUpdate); err != nil {
+		return err
+	}
+
 	return nil
+}
+
+// disconnectedLocalEdge retains the authenticated edge and its directional
+// policies while a stale funding block is disconnected. A replacement block
+// must prove that the same funding transaction and unspent output still exist
+// before the edge can be restored.
+type disconnectedLocalEdge struct {
+	info     *models.ChannelEdgeInfo
+	policies [2]*models.ChannelEdgePolicy
+}
+
+func (b *Builder) loadPendingLocalEdges() error {
+	pending, err := b.cfg.Graph.FetchPendingLocalEdges(context.TODO())
+	if err != nil {
+		return err
+	}
+	for _, edge := range pending {
+		id := edge.Info.ChannelID
+		snapshot := &disconnectedLocalEdge{
+			info:     edge.Info,
+			policies: edge.Policies,
+		}
+		b.disconnectedLocalEdges[id] = mergeDisconnectedLocalEdge(
+			b.disconnectedLocalEdges[id], snapshot,
+		)
+	}
+	return nil
+}
+
+func (b *Builder) restorePendingAtBest(bestHash *chainhash.Hash,
+	bestHeight uint32) error {
+
+	if len(b.disconnectedLocalEdges) == 0 || bestHash == nil {
+		return nil
+	}
+	return b.restoreDisconnectedLocalEdges(&chainview.FilteredBlock{
+		Hash:   *bestHash,
+		Height: bestHeight,
+	})
+}
+
+// mergeDisconnectedLocalEdge retains the last authenticated directional
+// policies if a partial restoration is disconnected again before retrying.
+func mergeDisconnectedLocalEdge(previous,
+	current *disconnectedLocalEdge) *disconnectedLocalEdge {
+
+	if previous == nil || previous.info.ChannelPoint !=
+		current.info.ChannelPoint {
+
+		return current
+	}
+	for i, policy := range previous.policies {
+		if policy == nil {
+			continue
+		}
+		newPolicy := current.policies[i]
+		if newPolicy == nil ||
+			newPolicy.LastUpdate.Before(policy.LastUpdate) {
+
+			current.policies[i] = policy
+		}
+	}
+	return current
+}
+
+func (b *Builder) restoreDisconnectedLocalEdges(
+	chainUpdate *chainview.FilteredBlock) error {
+
+	// Chain notifications may lag the backend. Restore only when the block
+	// just processed is still on its best chain.
+	canonicalHash, err := b.cfg.Chain.GetBlockHash(
+		int64(chainUpdate.Height),
+	)
+	if err != nil || canonicalHash == nil ||
+		*canonicalHash != chainUpdate.Hash {
+
+		return nil
+	}
+
+	for id, pending := range b.disconnectedLocalEdges {
+		scid := lnwire.NewShortChanIDFromInt(id)
+		if scid.BlockHeight > chainUpdate.Height {
+			continue
+		}
+
+		fundingHash, err := b.cfg.Chain.GetBlockHash(
+			int64(scid.BlockHeight),
+		)
+		if err != nil || fundingHash == nil {
+			continue
+		}
+		block, err := b.cfg.Chain.GetBlock(fundingHash)
+		if err != nil || block == nil ||
+			int(scid.TxIndex) >= len(block.Transactions) {
+
+			continue
+		}
+		tx := block.Transactions[scid.TxIndex]
+		if tx == nil || tx.TxHash() != pending.info.ChannelPoint.Hash ||
+			int(pending.info.ChannelPoint.Index) >= len(tx.TxOut) ||
+			pending.info.ChannelPoint.Index != uint32(scid.TxPosition) {
+
+			continue
+		}
+		output := tx.TxOut[scid.TxPosition]
+		if output == nil || output.Value != int64(pending.info.Capacity) {
+			continue
+		}
+		utxo, err := b.cfg.Chain.GetUtxo(
+			&pending.info.ChannelPoint, output.PkScript,
+			scid.BlockHeight, b.quit,
+		)
+		if err != nil || utxo == nil || utxo.Value != output.Value ||
+			!bytes.Equal(utxo.PkScript, output.PkScript) {
+
+			continue
+		}
+		// The backend can reorganize while GetUtxo is in flight. Do not
+		// publish a stale SCID if either observed block changed meanwhile.
+		latestFundingHash, err := b.cfg.Chain.GetBlockHash(
+			int64(scid.BlockHeight),
+		)
+		if err != nil || latestFundingHash == nil ||
+			*latestFundingHash != *fundingHash {
+
+			continue
+		}
+		latestProcessedHash, err := b.cfg.Chain.GetBlockHash(
+			int64(chainUpdate.Height),
+		)
+		if err != nil || latestProcessedHash == nil ||
+			*latestProcessedHash != chainUpdate.Hash {
+
+			continue
+		}
+
+		info := *pending.info
+		info.FundingScript = fn.Some(bytes.Clone(output.PkScript))
+		exists, zombie, err := b.cfg.Graph.HasChannelEdge(
+			context.TODO(), info.Version, id,
+		)
+		if (err != nil && !errors.Is(
+			err, graphdb.ErrGraphNoEdgesFound,
+		)) || zombie {
+
+			continue
+		}
+		if !exists {
+			if err := b.addEdge(context.TODO(), &info); err != nil {
+				log.Errorf("unable to restore re-included local "+
+					"edge %v: %v", id, err)
+				continue
+			}
+		}
+
+		storedInfo, first, second, err :=
+			b.cfg.Graph.FetchChannelEdgesByID(context.TODO(), id)
+		if err != nil || !sameRecoveredEdgeIdentity(
+			storedInfo, &info,
+		) {
+
+			continue
+		}
+		if storedInfo.AuthProof == nil && info.AuthProof != nil {
+			err := b.cfg.Graph.AddEdgeProof(
+				context.TODO(),
+				lnwire.NewShortChanIDFromInt(id),
+				info.AuthProof,
+			)
+			if err != nil {
+				log.Errorf("unable to restore re-included local "+
+					"proof %v: %v", id, err)
+				continue
+			}
+			storedInfo, _, _, err = b.cfg.Graph.FetchChannelEdgesByID(
+				context.TODO(), id,
+			)
+			if err != nil || !sameRecoveredEdgeIdentity(
+				storedInfo, &info,
+			) || storedInfo.AuthProof == nil {
+
+				continue
+			}
+		}
+
+		// A previous add may have persisted the edge before updating the
+		// chain filter, or gossip may have added it concurrently. Ensure
+		// spentness notifications remain active before dropping the snapshot.
+		if !b.cfg.AssumeChannelValid {
+			err := b.cfg.ChainView.UpdateFilter(
+				[]graphdb.EdgePoint{{
+					FundingPkScript: output.PkScript,
+					OutPoint:        info.ChannelPoint,
+				}}, b.bestHeight.Load(),
+			)
+			if err != nil {
+				log.Errorf("unable to refilter re-included local "+
+					"edge %v: %v", id, err)
+				continue
+			}
+		}
+		stored := [2]*models.ChannelEdgePolicy{first, second}
+		complete := true
+		for i, policy := range pending.policies {
+			if policy == nil || (stored[i] != nil &&
+				!stored[i].LastUpdate.Before(policy.LastUpdate)) {
+
+				continue
+			}
+			if err := b.updateEdge(context.TODO(), policy); err != nil {
+				log.Errorf("unable to restore re-included local "+
+					"policy %v: %v", id, err)
+				complete = false
+			}
+		}
+		if !complete {
+			continue
+		}
+		if err := b.cfg.Graph.DeletePendingLocalEdge(
+			context.TODO(), id,
+		); err != nil {
+			log.Errorf("unable to clear restored local edge %v: %v",
+				id, err)
+			continue
+		}
+		delete(b.disconnectedLocalEdges, id)
+		log.Infof("Restored re-included local edge %v after funding "+
+			"output validation", id)
+	}
+
+	return nil
+}
+
+// sameRecoveredEdgeIdentity rejects a same-SCID graph edge that belongs to a
+// different announcement. Matching only the funding outpoint would permit a
+// conflicting edge to consume the journal's authenticated policies.
+func sameRecoveredEdgeIdentity(stored,
+	pending *models.ChannelEdgeInfo) bool {
+
+	if stored == nil || pending == nil {
+		return false
+	}
+	return stored.Version == pending.Version &&
+		stored.ChannelID == pending.ChannelID &&
+		stored.ChainHash == pending.ChainHash &&
+		stored.NodeKey1Bytes == pending.NodeKey1Bytes &&
+		stored.NodeKey2Bytes == pending.NodeKey2Bytes &&
+		reflect.DeepEqual(
+			stored.BitcoinKey1Bytes, pending.BitcoinKey1Bytes,
+		) &&
+		reflect.DeepEqual(
+			stored.BitcoinKey2Bytes, pending.BitcoinKey2Bytes,
+		) &&
+		stored.ChannelPoint == pending.ChannelPoint &&
+		stored.Capacity == pending.Capacity &&
+		reflect.DeepEqual(stored.Features, pending.Features) &&
+		bytes.Equal(
+			stored.ExtraOpaqueData, pending.ExtraOpaqueData,
+		)
 }
 
 // assertNodeAnnFreshness returns a non-nil error if we have an announcement in

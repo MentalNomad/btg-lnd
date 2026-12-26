@@ -2895,10 +2895,6 @@ var exportChanBackupCommand = cli.Command{
 }
 
 func exportChanBackup(ctx *cli.Context) error {
-	ctxc := getContext()
-	client, cleanUp := getClient(ctx)
-	defer cleanUp()
-
 	// Show command help if no arguments provided
 	if ctx.NArg() == 0 && ctx.NumFlags() == 0 {
 		cli.ShowCommandHelp(ctx, "exportchanbackup")
@@ -2925,7 +2921,15 @@ func exportChanBackup(ctx *cli.Context) error {
 
 	if ctx.IsSet("output_file") {
 		outputFileName = ctx.String("output_file")
+		if lnd.IsBitcoinAppDataPath(outputFileName) {
+			return fmt.Errorf("BTG candidate policy: Bitcoin application " +
+				"backup path cannot be written by lncli")
+		}
 	}
+
+	ctxc := getContext()
+	client, cleanUp := getClient(ctx)
+	defer cleanUp()
 
 	if chanPointStr != "" {
 		chanPointRPC, err := parseChanPoint(chanPointStr)
@@ -2955,10 +2959,9 @@ func exportChanBackup(ctx *cli.Context) error {
 		}
 
 		if outputFileName != "" {
-			return os.WriteFile(
+			return writePrivateCredentialFile(
 				outputFileName,
 				chanBackup.ChanBackup,
-				0666,
 			)
 		}
 
@@ -2984,10 +2987,9 @@ func exportChanBackup(ctx *cli.Context) error {
 	}
 
 	if outputFileName != "" {
-		return os.WriteFile(
+		return writePrivateCredentialFile(
 			outputFileName,
 			chanBackup.MultiChanBackup.MultiChanBackup,
-			0666,
 		)
 	}
 
@@ -3051,10 +3053,6 @@ var verifyChanBackupCommand = cli.Command{
 }
 
 func verifyChanBackup(ctx *cli.Context) error {
-	ctxc := getContext()
-	client, cleanUp := getClient(ctx)
-	defer cleanUp()
-
 	// Show command help if no arguments provided
 	if ctx.NArg() == 0 && ctx.NumFlags() == 0 {
 		cli.ShowCommandHelp(ctx, "verifychanbackup")
@@ -3065,6 +3063,10 @@ func verifyChanBackup(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+
+	ctxc := getContext()
+	client, cleanUp := getClient(ctx)
+	defer cleanUp()
 
 	verifyReq := lnrpc.ChanBackupSnapshot{}
 
@@ -3187,7 +3189,12 @@ func parseChanBackups(ctx *cli.Context) (*lnrpc.RestoreChanBackupRequest, error)
 		}, nil
 
 	case ctx.IsSet("single_file"):
-		packedSingle, err := os.ReadFile(ctx.String("single_file"))
+		path := ctx.String("single_file")
+		if lnd.IsBitcoinAppDataPath(path) {
+			return nil, fmt.Errorf("BTG candidate policy: Bitcoin " +
+				"application backup path cannot be read by lncli")
+		}
+		packedSingle, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("unable to decode single "+
 				"packed backup: %v", err)
@@ -3204,7 +3211,12 @@ func parseChanBackups(ctx *cli.Context) (*lnrpc.RestoreChanBackupRequest, error)
 		}, nil
 
 	case ctx.IsSet("multi_file"):
-		packedMulti, err := os.ReadFile(ctx.String("multi_file"))
+		path := ctx.String("multi_file")
+		if lnd.IsBitcoinAppDataPath(path) {
+			return nil, fmt.Errorf("BTG candidate policy: Bitcoin " +
+				"application backup path cannot be read by lncli")
+		}
+		packedMulti, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("unable to decode multi packed "+
 				"backup: %v", err)
@@ -3222,10 +3234,6 @@ func parseChanBackups(ctx *cli.Context) (*lnrpc.RestoreChanBackupRequest, error)
 }
 
 func restoreChanBackup(ctx *cli.Context) error {
-	ctxc := getContext()
-	client, cleanUp := getClient(ctx)
-	defer cleanUp()
-
 	// Show command help if no arguments provided
 	if ctx.NArg() == 0 && ctx.NumFlags() == 0 {
 		cli.ShowCommandHelp(ctx, "restorechanbackup")
@@ -3238,6 +3246,10 @@ func restoreChanBackup(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+
+	ctxc := getContext()
+	client, cleanUp := getClient(ctx)
+	defer cleanUp()
 
 	req.Backup = backups.Backup
 

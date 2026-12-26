@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -34,6 +35,10 @@ var (
 type InputSet interface {
 	// Inputs returns the set of inputs that should be used to create a tx.
 	Inputs() []input.Input
+
+	// NurseryAdmissions returns the provenance of nursery inputs in this
+	// batch. An incomplete or reoffered admission fails the entire batch.
+	NurseryAdmissions() ([]NurseryAdmission, error)
 
 	// AddWalletInputs adds wallet inputs to the set until its budget is
 	// covered, subject to the wallet input count and transaction weight
@@ -554,6 +559,41 @@ func (b *BudgetInputSet) Inputs() []input.Input {
 	}
 
 	return inputs
+}
+
+// NurseryAdmissions returns all tagged nursery offer identities in this input
+// set. Wallet inputs and untagged inputs are omitted; the latter can still
+// include the legacy nursery path until its live handoff is wired.
+func (b *BudgetInputSet) NurseryAdmissions() ([]NurseryAdmission, error) {
+	var admissions []NurseryAdmission
+	for _, inp := range b.inputs {
+		if inp.params.NurseryGeneration.IsNone() {
+			if inp.params.AdmissionToken.IsSome() ||
+				inp.admissionToken.IsSome() {
+
+				return nil, fmt.Errorf("nursery admission without "+
+					"generation for %v", inp.OutPoint())
+			}
+			continue
+		}
+		generation := inp.params.NurseryGeneration.UnwrapOr(
+			chainhash.Hash{},
+		)
+		token := inp.params.AdmissionToken.UnwrapOr(chainhash.Hash{})
+		owner := inp.admissionToken.UnwrapOr(chainhash.Hash{})
+		if generation == (chainhash.Hash{}) || token == (chainhash.Hash{}) ||
+			owner != token || inp.withdrawAmbiguous {
+
+			return nil, fmt.Errorf("uncertain nursery admission for %v",
+				inp.OutPoint())
+		}
+		admissions = append(admissions, NurseryAdmission{
+			OutPoint:   inp.OutPoint(),
+			Generation: generation,
+			Token:      token,
+		})
+	}
+	return admissions, nil
 }
 
 // inputAmts returns two values for the set - the total input amount, and the

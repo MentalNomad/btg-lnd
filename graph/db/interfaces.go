@@ -421,7 +421,18 @@ type Store interface { //nolint:interfacebloat
 	// that are no longer confirmed from the graph. The prune log will be
 	// set to the last prune height valid for the remaining chain.
 	// Channels that were removed from the graph resulting from the
-	// disconnected block are returned.
+	// disconnected block are returned. When localNode is supplied, its v1
+	// edges and both policies must be journaled in the same transaction
+	// before deletion.
 	DisconnectBlockAtHeight(ctx context.Context,
-		height uint32) ([]*models.ChannelEdgeInfo, error)
+		height uint32, localNode ...route.Vertex) (
+		[]*models.ChannelEdgeInfo, error)
+
+	// FetchPendingLocalEdges returns durable local edges awaiting canonical
+	// funding-output validation after a disconnect.
+	FetchPendingLocalEdges(ctx context.Context) (
+		[]*PendingLocalEdge, error)
+
+	// DeletePendingLocalEdge removes a successfully restored pending edge.
+	DeletePendingLocalEdge(ctx context.Context, chanID uint64) error
 }

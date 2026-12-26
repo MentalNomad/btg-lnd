@@ -36,6 +36,23 @@ func (s *MockSweeperStore) StoreTx(tr *TxRecord) error {
 	return args.Error(0)
 }
 
+// RecordPublishIntent records the signed transaction before publication.
+func (s *MockSweeperStore) RecordPublishIntent(tx *wire.MsgTx) error {
+	args := s.Called(tx)
+	return args.Error(0)
+}
+
+// GetPublishIntent returns a previously recorded signed transaction.
+func (s *MockSweeperStore) GetPublishIntent(
+	txid chainhash.Hash) (*wire.MsgTx, error) {
+
+	args := s.Called(txid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*wire.MsgTx), args.Error(1)
+}
+
 // ListSweeps lists all the sweeps we have successfully published.
 func (s *MockSweeperStore) ListSweeps() ([]chainhash.Hash, error) {
 	args := s.Called()
@@ -221,6 +238,11 @@ func (m *MockInputSet) Inputs() []input.Input {
 	}
 
 	return args.Get(0).([]input.Input)
+}
+
+// NurseryAdmissions returns no nursery provenance for generic mock sets.
+func (m *MockInputSet) NurseryAdmissions() ([]NurseryAdmission, error) {
+	return nil, nil
 }
 
 // FeeRate returns the fee rate that should be used for the tx.

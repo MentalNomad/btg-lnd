@@ -394,25 +394,7 @@ func NewPartialChainControl(cfg *Config) (*PartialChainControl, func(), error) {
 			DisableAutoReconnect: false,
 			DisableTLS:           true,
 			HTTPPostMode:         true,
-		}
-
-		// If feeurl is not provided, use bitcoind's fee estimator.
-		if cfg.Fee.URL == "" {
-			log.Infof("Initializing bitcoind backed fee estimator "+
-				"in %s mode", bitcoindMode.EstimateMode)
-
-			// Finally, we'll re-initialize the fee estimator, as
-			// if we're using bitcoind as a backend, then we can
-			// use live fee estimates, rather than a statically
-			// coded value.
-			fallBackFeeRate := chainfee.SatPerKVByte(25 * 1000)
-			cc.FeeEstimator, err = chainfee.NewBitcoindEstimator(
-				*rpcConfig, bitcoindMode.EstimateMode,
-				fallBackFeeRate.FeePerKWeight(),
-			)
-			if err != nil {
-				return nil, nil, err
-			}
+			BTGActivationHeight:  cfg.ActiveNetParams.BTGActivationHeight,
 		}
 
 		// We need to use some apis that are not exposed by btcwallet,
@@ -423,12 +405,16 @@ func NewPartialChainControl(cfg *Config) (*PartialChainControl, func(), error) {
 			return nil, nil, err
 		}
 
-		// Before we continue any further, we'll ensure that the
-		// backend understands Taproot. If not, then all the default
-		// features can't be used.
-		if !backendSupportsTaproot(chainConn) {
-			return nil, nil, fmt.Errorf("node backend does not " +
-				"support taproot")
+		// The isolated BTG candidate gates Taproot features and instead
+		// requires its enabled v0/CSV regime to be active. Bitcoin keeps
+		// the upstream Taproot capability requirement.
+		if err := checkBackendSupport(
+			chainConn, cfg.ActiveNetParams.Params,
+		); err != nil {
+			chainConn.Shutdown()
+			chainConn.WaitForShutdown()
+			bitcoindConn.Stop()
+			return nil, nil, err
 		}
 
 		// The api we will use for our health check depends on the
@@ -536,6 +522,21 @@ func NewPartialChainControl(cfg *Config) (*PartialChainControl, func(), error) {
 			// healthy connection to the network by checking the
 			// number of outbound peers.
 			return checkOutboundPeers(chainConn)
+		}
+
+		// Construct the fee RPC client only after capability, health and
+		// notification validation, so those refusals create no fee client.
+		if cfg.Fee.URL == "" {
+			log.Infof("Initializing bitcoind backed fee estimator "+
+				"in %s mode", bitcoindMode.EstimateMode)
+			fallBackFeeRate := chainfee.SatPerKVByte(25 * 1000)
+			cc.FeeEstimator, err = chainfee.NewBitcoindEstimator(
+				*rpcConfig, bitcoindMode.EstimateMode,
+				fallBackFeeRate.FeePerKWeight(),
+			)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 
 	case "btcd":

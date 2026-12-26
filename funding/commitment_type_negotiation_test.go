@@ -568,3 +568,27 @@ func TestCommitmentTypeNegotiation(t *testing.T) {
 		}
 	}
 }
+
+func TestCandidateNegotiatesStaticRemoteKeyWithoutAnchors(t *testing.T) {
+	t.Parallel()
+
+	local := lnwire.NewFeatureVector(
+		lnwire.NewRawFeatureVector(lnwire.StaticRemoteKeyRequired),
+		lnwire.Features,
+	)
+	remote := lnwire.NewFeatureVector(
+		lnwire.NewRawFeatureVector(lnwire.StaticRemoteKeyOptional),
+		lnwire.Features,
+	)
+
+	channelType, commitmentType, err := negotiateCommitmentType(
+		nil, local, remote,
+	)
+	require.NoError(t, err)
+	require.Equal(t, lnwallet.CommitmentTypeTweakless, commitmentType)
+	negotiated := lnwire.RawFeatureVector(*channelType)
+	require.True(t, negotiated.IsSet(lnwire.StaticRemoteKeyRequired))
+	require.False(t, negotiated.IsSet(
+		lnwire.AnchorsZeroFeeHtlcTxRequired,
+	))
+}

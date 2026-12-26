@@ -7,6 +7,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnwire"
 )
 
@@ -118,12 +119,33 @@ func (s *ShortChanIDChanLocator) Locate(fundingTx *wire.MsgTx) (
 // us to fully verify out initial commitment spend based on the on-chain state
 // of the funding output.
 type CommitmentContext struct {
+	// SigningContext selects the candidate ForkID digest and VM flags. Its
+	// zero value preserves the historical Bitcoin validation behavior.
+	SigningContext input.SigningContext
+
 	// Value is the known size of the channel.
 	Value btcutil.Amount
 
 	// FullySignedCommitTx is the fully signed commitment transaction. This
 	// should include a valid witness.
 	FullySignedCommitTx *wire.MsgTx
+}
+
+func validateBTGFundingWitness(commitTx *wire.MsgTx) error {
+	// The supported funding witness is CHECKMULTISIG: dummy, two signatures,
+	// witness script. Inspect only its known signature positions.
+	if commitTx == nil || len(commitTx.TxIn) == 0 ||
+		len(commitTx.TxIn[0].Witness) != 4 {
+		return fmt.Errorf("BTG funding witness must contain two ALL/ForkID signatures")
+	}
+	for _, sig := range commitTx.TxIn[0].Witness[1:3] {
+		if len(sig) == 0 || sig[len(sig)-1] != byte(
+			txscript.SigHashAll|txscript.SigHashForkID,
+		) {
+			return fmt.Errorf("BTG funding witness signature must use SIGHASH_ALL with ForkID")
+		}
+	}
+	return nil
 }
 
 // Context is the main validation contxet. For a given channel, all fields but
@@ -190,9 +212,15 @@ func Validate(ctx *Context) (*wire.OutPoint, error) {
 		ctx.MultiSigPkScript, fundingValue,
 	)
 	commitTx := ctx.CommitCtx.FullySignedCommitTx
+	if ctx.CommitCtx.SigningContext.IsBTG() {
+		if err := validateBTGFundingWitness(commitTx); err != nil {
+			return nil, err
+		}
+	}
 	hashCache := txscript.NewTxSigHashes(commitTx, prevFetcher)
 	vm, err := txscript.NewEngine(
-		ctx.MultiSigPkScript, commitTx, 0, txscript.StandardVerifyFlags,
+		ctx.MultiSigPkScript, commitTx, 0,
+		ctx.CommitCtx.SigningContext.ScriptFlags(txscript.StandardVerifyFlags),
 		nil, hashCache, fundingValue, prevFetcher,
 	)
 	if err != nil {

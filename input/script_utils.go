@@ -237,6 +237,16 @@ func GenTaprootFundingScript(aPub, bPub *btcec.PublicKey,
 // multi-sig output.
 func SpendMultiSig(witnessScript, pubA []byte, sigA Signature,
 	pubB []byte, sigB Signature) [][]byte {
+	return SpendMultiSigWithHashType(
+		witnessScript, pubA, sigA, pubB, sigB, txscript.SigHashAll,
+	)
+}
+
+// SpendMultiSigWithHashType generates the 2-of-2 P2WSH witness using the
+// requested effective hash type. SpendMultiSig retains the historical
+// Bitcoin SIGHASH_ALL behavior for existing callers.
+func SpendMultiSigWithHashType(witnessScript, pubA []byte, sigA Signature,
+	pubB []byte, sigB Signature, hashType txscript.SigHashType) [][]byte {
 
 	witness := make([][]byte, 4)
 
@@ -249,11 +259,11 @@ func SpendMultiSig(witnessScript, pubA []byte, sigA Signature,
 	// ensure the signatures appear on the Script Virtual Machine stack in
 	// the correct order.
 	if bytes.Compare(pubA, pubB) == 1 {
-		witness[1] = append(sigB.Serialize(), byte(txscript.SigHashAll))
-		witness[2] = append(sigA.Serialize(), byte(txscript.SigHashAll))
+		witness[1] = append(sigB.Serialize(), byte(hashType))
+		witness[2] = append(sigA.Serialize(), byte(hashType))
 	} else {
-		witness[1] = append(sigA.Serialize(), byte(txscript.SigHashAll))
-		witness[2] = append(sigB.Serialize(), byte(txscript.SigHashAll))
+		witness[1] = append(sigA.Serialize(), byte(hashType))
+		witness[2] = append(sigB.Serialize(), byte(hashType))
 	}
 
 	// Finally, add the preimage as the last witness element.
@@ -1943,7 +1953,7 @@ func HtlcSecondLevelSpend(signer Signer, signDesc *SignDescriptor,
 	// witness script), in order to force execution to the second portion
 	// of the if clause.
 	witnessStack := wire.TxWitness(make([][]byte, 3))
-	witnessStack[0] = append(sweepSig.Serialize(), byte(txscript.SigHashAll))
+	witnessStack[0] = append(sweepSig.Serialize(), byte(signDesc.HashType))
 	witnessStack[1] = nil
 	witnessStack[2] = signDesc.WitnessScript
 
