@@ -1726,6 +1726,26 @@ func TestHasChanStatus(t *testing.T) {
 	}
 }
 
+func TestOffchainDisabledStatus(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		status   ChannelStatus
+		expected bool
+	}{
+		{"active", ChanStatusDefault, false},
+		{"closing", ChanStatusCommitBroadcasted, true},
+		{"borked", ChanStatusBorked, true},
+		{"restored", ChanStatusRestored, true},
+		{"local data loss", ChanStatusLocalDataLoss, true},
+		{"combined", ChanStatusBorked | ChanStatusLocalDataLoss, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			channel := &OpenChannel{chanStatus: test.status}
+			require.Equal(t, test.expected, channel.IsOffchainDisabled())
+		})
+	}
+}
+
 // TestKeyLocatorEncoding tests that we are able to serialize a given
 // keychain.KeyLocator. After successfully encoding, we check that the decode
 // output arrives at the same initial KeyLocator.

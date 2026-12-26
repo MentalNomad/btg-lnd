@@ -16,9 +16,11 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/txsort"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/txscript"
@@ -31,6 +33,7 @@ import (
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
+	"github.com/lightningnetwork/lnd/lnwallet/chanvalidate"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/mock"
@@ -52,6 +55,554 @@ func createHTLC(id int, amount lnwire.MilliSatoshi) (*lnwire.UpdateAddHTLC, [32]
 		Amount:      amount,
 		Expiry:      uint32(5),
 	}, returnPreimage
+}
+
+func TestCandidateChannelSigningPolicy(t *testing.T) {
+	activationHeight := uint32(1)
+	context := input.NewSigningContext(&chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	})
+	bitcoin := input.SigningContext{}
+
+	require.NoError(t, validateCandidateChannelType(
+		context, channeldb.SingleFunderTweaklessBit,
+	))
+	for _, chanType := range []channeldb.ChannelType{
+		0,
+		channeldb.SingleFunderTweaklessBit | channeldb.AnchorOutputsBit,
+		channeldb.SingleFunderTweaklessBit | channeldb.LeaseExpirationBit,
+		channeldb.SingleFunderTweaklessBit | channeldb.SimpleTaprootFeatureBit,
+	} {
+		require.Error(t, validateCandidateChannelType(context, chanType))
+	}
+	require.NoError(t, validateCandidateChannelType(bitcoin, 0))
+
+	// A historical type-0 channel may be reconstructed only when it is
+	// non-pending and already marked restored or irreconcilable. This must
+	// not relax the new/ordinary BTG channel policy above.
+	require.True(t, legacyRecoveryOnly(context, 0, false, true, false))
+	require.True(t, legacyRecoveryOnly(context, 0, false, false, true))
+	for _, state := range []struct {
+		chanType channeldb.ChannelType
+		pending  bool
+		restored bool
+		borked   bool
+	}{
+		{0, false, false, false},
+		{0, true, true, false},
+		{0, true, false, true},
+		{channeldb.SingleFunderTweaklessBit, false, true, false},
+		{channeldb.AnchorOutputsBit, false, true, false},
+		{channeldb.LeaseExpirationBit, false, false, true},
+		{channeldb.SimpleTaprootFeatureBit, false, true, false},
+	} {
+		require.False(t, legacyRecoveryOnly(
+			context, state.chanType, state.pending,
+			state.restored, state.borked,
+		))
+	}
+	require.False(t, legacyRecoveryOnly(bitcoin, 0, false, true, false))
+
+	require.Equal(t, txscript.SigHashAll|txscript.SigHashForkID,
+		contextualHashType(context, txscript.SigHashAll))
+	require.Equal(t, txscript.SigHashAll,
+		contextualHashType(bitcoin, txscript.SigHashAll))
+	require.Zero(t, contextualHashType(context, txscript.SigHashSingle))
+	require.Equal(t, txscript.SigHashSingle,
+		contextualHashType(bitcoin, txscript.SigHashSingle))
+}
+
+func TestBTGLegacyRecoveryChannelConstructor(t *testing.T) {
+	activationHeight := uint32(1)
+	params := &chaincfg.Params{BTGActivationHeight: &activationHeight}
+	context := input.NewSigningContext(params)
+
+	newChannel := func(t *testing.T) (*channeldb.OpenChannel, input.Signer) {
+		t.Helper()
+		alice, _, err := CreateTestChannels(t, channeldb.SingleFunderBit)
+		require.NoError(t, err)
+		privates := alice.Signer.(*input.MockSigner).Privkeys
+		return alice.channelState, input.NewMockSigner(privates, params)
+	}
+
+	t.Run("ordinary type0 remains rejected", func(t *testing.T) {
+		state, signer := newChannel(t)
+		_, err := NewLightningChannel(signer, state, nil,
+			WithSigningContext(context))
+		require.ErrorContains(t, err, "static-remote-key")
+	})
+
+	t.Run("borked non-pending type0 reconstructs", func(t *testing.T) {
+		state, signer := newChannel(t)
+		require.NoError(t, state.MarkBorked())
+		restored, err := NewLightningChannel(signer, state, nil,
+			WithSigningContext(context))
+		require.NoError(t, err)
+		require.Equal(t, txscript.SigHashAll|txscript.SigHashForkID,
+			restored.signDesc.HashType)
+	})
+
+	t.Run("pending borked type0 remains rejected", func(t *testing.T) {
+		state, signer := newChannel(t)
+		require.NoError(t, state.MarkBorked())
+		state.IsPending = true
+		_, err := NewLightningChannel(signer, state, nil,
+			WithSigningContext(context))
+		require.ErrorContains(t, err, "static-remote-key")
+	})
+
+	t.Run("restored non-pending type0 reconstructs", func(t *testing.T) {
+		state, signer := newChannel(t)
+		require.NoError(t, state.ApplyChanStatus(
+			channeldb.ChanStatusRestored))
+		restored, err := NewLightningChannel(signer, state, nil,
+			WithSigningContext(context))
+		require.NoError(t, err)
+		require.Equal(t, txscript.SigHashAll|txscript.SigHashForkID,
+			restored.signDesc.HashType)
+	})
+}
+
+func TestCloseSummaryRequiresSignerSigningContext(t *testing.T) {
+	activationHeight := uint32(1)
+	btgParams := &chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	}
+	btgContext := input.NewSigningContext(btgParams)
+	bitcoinSigner := input.NewMockSigner(nil, nil)
+	btgSigner := input.NewMockSigner(nil, btgParams)
+
+	tests := []struct {
+		name string
+		call func(input.Signer, ...input.SigningContext) error
+	}{
+		{
+			name: "local force close",
+			call: func(signer input.Signer,
+				contexts ...input.SigningContext) error {
+				_, err := NewLocalForceCloseSummary(
+					nil, signer, nil, 0, 0, fn.None[AuxLeafStore](),
+					fn.None[AuxContractResolver](), contexts...,
+				)
+				return err
+			},
+		},
+		{
+			name: "unilateral close",
+			call: func(signer input.Signer,
+				contexts ...input.SigningContext) error {
+				_, err := NewUnilateralCloseSummary(
+					nil, signer, nil,
+					channeldb.ChannelCommitment{}, nil,
+					fn.None[AuxLeafStore](),
+					fn.None[AuxContractResolver](), contexts...,
+				)
+				return err
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.call(btgSigner)
+			require.ErrorContains(t, err,
+				"does not match configured signer context")
+
+			err = test.call(bitcoinSigner, btgContext)
+			require.ErrorContains(t, err,
+				"does not match configured signer context")
+		})
+	}
+}
+
+func TestSignedCommitRequiresEffectiveBTGHashType(t *testing.T) {
+	activationHeight := uint32(1)
+	btgSigner := input.NewMockSigner(nil, &chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	})
+	bitcoinSigner := input.NewMockSigner(nil, nil)
+
+	for _, test := range []struct {
+		name      string
+		hashType  txscript.SigHashType
+		taproot   bool
+		wantError bool
+	}{
+		{
+			name:      "BTG effective ALL",
+			hashType:  txscript.SigHashAll | txscript.SigHashForkID,
+			wantError: false,
+		},
+		{
+			name:      "stale Bitcoin ALL",
+			hashType:  txscript.SigHashAll,
+			wantError: true,
+		},
+		{
+			name:      "BTG Taproot branch",
+			hashType:  txscript.SigHashAll | txscript.SigHashForkID,
+			taproot:   true,
+			wantError: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			desc := &input.SignDescriptor{HashType: test.hashType}
+			inputs := SignedCommitTxInputs{SignDesc: desc}
+			if test.taproot {
+				inputs.Taproot = fn.Some(TaprootSignedCommitTxInputs{})
+			}
+
+			err := validateSignedCommitSigningContext(inputs, btgSigner)
+			if test.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			// Generic Bitcoin descriptors retain their prior hash-type
+			// semantics, including SIGHASH_ALL without ForkID.
+			err = validateSignedCommitSigningContext(inputs, bitcoinSigner)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestChannelSigningContextRejectsBitcoinDigest(t *testing.T) {
+	priv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	otherPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	pub := priv.PubKey()
+	otherPub := otherPriv.PubKey()
+	script, err := input.GenMultiSigScript(
+		pub.SerializeCompressed(), otherPub.SerializeCompressed(),
+	)
+	require.NoError(t, err)
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(1, []byte{txscript.OP_TRUE}))
+	hashes := input.NewTxSigHashesV0Only(tx)
+
+	bitcoinDigest, err := txscript.CalcWitnessSigHash(
+		script, hashes, txscript.SigHashAll, tx, 0, 100_000,
+	)
+	require.NoError(t, err)
+	activationHeight := uint32(1)
+	btgContext := input.NewSigningContext(&chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	})
+	btgDigest, err := btgContext.CalcWitnessSigHash(
+		script, hashes, txscript.SigHashAll, tx, 0, 100_000,
+	)
+	require.NoError(t, err)
+	require.NotEqual(t, bitcoinDigest, btgDigest)
+
+	bitcoinSig := ecdsa.Sign(priv, bitcoinDigest)
+	bitcoinSigDER, err := ecdsa.ParseDERSignature(bitcoinSig.Serialize())
+	require.NoError(t, err)
+	require.True(t, bitcoinSigDER.Verify(bitcoinDigest, pub))
+	require.False(t, bitcoinSigDER.Verify(btgDigest, pub))
+
+	btgSig := ecdsa.Sign(otherPriv, btgDigest)
+	btgSigDER, err := ecdsa.ParseDERSignature(btgSig.Serialize())
+	require.NoError(t, err)
+	require.True(t, btgSigDER.Verify(btgDigest, otherPub))
+	require.False(t, btgSigDER.Verify(bitcoinDigest, otherPub))
+}
+
+func TestReceiveNewCommitmentSigningContext(t *testing.T) {
+	activationHeight := uint32(1)
+	btgContext := input.NewSigningContext(&chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	})
+	bitcoinContext := input.SigningContext{}
+
+	for _, test := range []struct {
+		name         string
+		aliceContext input.SigningContext
+		bobContext   input.SigningContext
+		wantErr      bool
+	}{
+		{
+			name:         "matched BTG peers",
+			aliceContext: btgContext,
+			bobContext:   btgContext,
+		},
+		{
+			name:         "Bitcoin peer signature rejected",
+			aliceContext: bitcoinContext,
+			bobContext:   btgContext,
+			wantErr:      true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			alice, bob, err := createTestChannelsWithSigningContexts(
+				t, channeldb.SingleFunderTweaklessBit,
+				test.aliceContext, test.bobContext,
+			)
+			require.NoError(t, err)
+
+			newCommit, err := alice.SignNextCommitment(ctxb)
+			require.NoError(t, err)
+			err = bob.ReceiveNewCommitment(newCommit.CommitSigs)
+			if test.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestRestoredBTGChannelContext(t *testing.T) {
+	activationHeight := uint32(1)
+	btgContext := input.NewSigningContext(&chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	})
+	alice, bob, err := createTestChannelsWithSigningContexts(
+		t, channeldb.SingleFunderTweaklessBit, btgContext, btgContext,
+	)
+	require.NoError(t, err)
+	require.Equal(t, txscript.SigHashAll|txscript.SigHashForkID,
+		alice.signDesc.HashType)
+
+	var serialized bytes.Buffer
+	require.NoError(t, input.WriteSignDescriptor(
+		&serialized, alice.signDesc,
+	))
+	restoredDesc := &input.SignDescriptor{}
+	require.NoError(t, input.ReadSignDescriptor(&serialized, restoredDesc))
+	require.Equal(t, txscript.SigHashAll|txscript.SigHashForkID,
+		restoredDesc.HashType)
+
+	// Re-open from the DB-backed state rather than ChannelState's public copy,
+	// whose database handle is intentionally stripped.
+	state := alice.channelState
+	restored, err := NewLightningChannel(
+		alice.Signer, state, nil, WithSigningContext(btgContext),
+	)
+	require.NoError(t, err)
+	require.Equal(t, txscript.SigHashAll|txscript.SigHashForkID,
+		restored.signDesc.HashType)
+
+	// Exercise the deserialized descriptor itself: use it to sign a real
+	// funding spend, replace Alice's signature in the fully assembled
+	// commitment witness, then execute that witness under BTG script flags.
+	fundingTx := wire.NewMsgTx(2)
+	fundingTx.AddTxOut(wire.NewTxOut(
+		restoredDesc.Output.Value, restoredDesc.Output.PkScript,
+	))
+	fundingPoint := wire.OutPoint{Hash: fundingTx.TxHash(), Index: 0}
+	spendTx := wire.NewMsgTx(2)
+	spendTx.AddTxIn(wire.NewTxIn(&fundingPoint, nil, nil))
+	spendTx.AddTxOut(wire.NewTxOut(1, []byte{txscript.OP_TRUE}))
+	restoredDesc.SigHashes = input.NewTxSigHashesV0Only(spendTx)
+	localSig, err := alice.Signer.SignOutputRaw(spendTx, restoredDesc)
+	require.NoError(t, err)
+	remoteDesc := *restoredDesc
+	remoteDesc.KeyDesc = alice.channelState.RemoteChanCfg.MultiSigKey
+	remoteSig, err := bob.Signer.SignOutputRaw(spendTx, &remoteDesc)
+	require.NoError(t, err)
+	spendTx.TxIn[0].Witness = input.SpendMultiSigWithHashType(
+		restoredDesc.WitnessScript,
+		alice.channelState.LocalChanCfg.MultiSigKey.PubKey.SerializeCompressed(),
+		localSig,
+		alice.channelState.RemoteChanCfg.MultiSigKey.PubKey.SerializeCompressed(),
+		remoteSig, restoredDesc.HashType,
+	)
+	requireCandidateFundingCommitmentValid(
+		t, btgContext, fundingTx, spendTx, restoredDesc,
+	)
+
+	// Keep the same suffix while using a Bitcoin-committed digest. BTG VM
+	// verification must reject it; changing only the suffix to 0x01 must
+	// also fail because ForkID is mandatory on this chain.
+	bitcoinAlice := input.NewMockSigner(
+		alice.Signer.(*input.MockSigner).Privkeys, nil,
+	)
+	bitcoinBob := input.NewMockSigner(
+		bob.Signer.(*input.MockSigner).Privkeys, nil,
+	)
+	bitcoinLocalSig, err := bitcoinAlice.SignOutputRaw(spendTx, restoredDesc)
+	require.NoError(t, err)
+	bitcoinRemoteSig, err := bitcoinBob.SignOutputRaw(spendTx, &remoteDesc)
+	require.NoError(t, err)
+	spendTx.TxIn[0].Witness = input.SpendMultiSigWithHashType(
+		restoredDesc.WitnessScript,
+		alice.channelState.LocalChanCfg.MultiSigKey.PubKey.SerializeCompressed(),
+		bitcoinLocalSig,
+		alice.channelState.RemoteChanCfg.MultiSigKey.PubKey.SerializeCompressed(),
+		bitcoinRemoteSig, restoredDesc.HashType,
+	)
+	require.Error(t, candidateFundingCommitmentValidationError(
+		btgContext, fundingTx, spendTx, restoredDesc,
+	))
+	spendTx.TxIn[0].Witness = input.SpendMultiSigWithHashType(
+		restoredDesc.WitnessScript,
+		alice.channelState.LocalChanCfg.MultiSigKey.PubKey.SerializeCompressed(),
+		localSig,
+		alice.channelState.RemoteChanCfg.MultiSigKey.PubKey.SerializeCompressed(),
+		remoteSig, txscript.SigHashAll,
+	)
+	require.Error(t, candidateFundingCommitmentValidationError(
+		btgContext, fundingTx, spendTx, restoredDesc,
+	))
+
+	_, err = NewLightningChannel(alice.Signer, state, nil)
+	require.ErrorContains(t, err, "does not match configured signer context")
+}
+
+func requireCandidateFundingCommitmentValid(t *testing.T,
+	context input.SigningContext, fundingTx, tx *wire.MsgTx,
+	desc *input.SignDescriptor) {
+	t.Helper()
+	require.NoError(t, candidateFundingCommitmentValidationError(
+		context, fundingTx, tx, desc,
+	))
+}
+
+func candidateFundingCommitmentValidationError(context input.SigningContext,
+	fundingTx, tx *wire.MsgTx, desc *input.SignDescriptor) error {
+	fundingPoint := wire.OutPoint{Hash: fundingTx.TxHash(), Index: 0}
+	_, err := chanvalidate.Validate(&chanvalidate.Context{
+		Locator: &chanvalidate.OutPointChanLocator{
+			ChanPoint: fundingPoint,
+		},
+		MultiSigPkScript: desc.Output.PkScript,
+		FundingTx:        fundingTx,
+		CommitCtx: &chanvalidate.CommitmentContext{
+			SigningContext:      context,
+			Value:               btcutil.Amount(desc.Output.Value),
+			FullySignedCommitTx: tx,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func TestHTLCValidationRejectsBitcoinDigest(t *testing.T) {
+	activationHeight := uint32(1)
+	btgContext := input.NewSigningContext(&chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	})
+	for _, incoming := range []bool{false, true} {
+		direction := "offered timeout"
+		if incoming {
+			direction = "received success"
+		}
+		t.Run(direction, func(t *testing.T) {
+			for _, useBitcoinHtlcSig := range []bool{false, true} {
+				name := "valid BTG HTLC signatures"
+				if useBitcoinHtlcSig {
+					name = "Bitcoin HTLC signatures rejected"
+				}
+				t.Run(name, func(t *testing.T) {
+					alice, bob, err := createTestChannelsWithSigningContexts(
+						t, channeldb.SingleFunderTweaklessBit,
+						btgContext, btgContext,
+					)
+					require.NoError(t, err)
+
+					sender, receiver := alice, bob
+					if incoming {
+						sender, receiver = bob, alice
+					}
+					preimage := bytes.Repeat([]byte{0x42}, 32)
+					paymentHash := sha256.Sum256(preimage)
+					htlc := &lnwire.UpdateAddHTLC{
+						PaymentHash: paymentHash,
+						Amount:      lnwire.NewMSatFromSatoshis(100_000),
+						Expiry:      10,
+					}
+					_, err = sender.AddHTLC(htlc, nil)
+					require.NoError(t, err)
+					_, err = receiver.ReceiveHTLC(htlc)
+					require.NoError(t, err)
+
+					commitSigner := sender
+					commitReceiver := receiver
+					if !incoming {
+						// First lock the HTLC into the receiver's local
+						// commitment. The receiver then signs the sender's
+						// local commitment, exercising the outgoing timeout
+						// validation branch at the sender.
+						firstCommit, signErr := sender.SignNextCommitment(ctxb)
+						require.NoError(t, signErr)
+						require.NoError(t, receiver.ReceiveNewCommitment(
+							firstCommit.CommitSigs,
+						))
+						revocation, _, _, revokeErr :=
+							receiver.RevokeCurrentCommitment()
+						require.NoError(t, revokeErr)
+						_, _, err = sender.ReceiveRevocation(revocation)
+						require.NoError(t, err)
+						commitSigner = receiver
+						commitReceiver = sender
+					}
+
+					newCommit, err := commitSigner.SignNextCommitment(ctxb)
+					require.NoError(t, err)
+					require.NotEmpty(t, newCommit.CommitSigs.HtlcSigs,
+						"the selected commitment direction must contain an HTLC signature")
+					if useBitcoinHtlcSig {
+						bitcoinSigs := signRemoteHtlcJobs(
+							t, commitSigner,
+							commitSigner.commitChains.Remote.tip(),
+							input.SigningContext{},
+						)
+						require.Len(t, bitcoinSigs,
+							len(newCommit.CommitSigs.HtlcSigs))
+						require.NotEmpty(t, bitcoinSigs)
+						newCommit.CommitSigs.HtlcSigs = bitcoinSigs
+					}
+
+					err = commitReceiver.ReceiveNewCommitment(
+						newCommit.CommitSigs,
+					)
+					if useBitcoinHtlcSig {
+						var invalidHtlcSig *InvalidHtlcSigError
+						require.ErrorAs(t, err, &invalidHtlcSig)
+					} else {
+						require.NoError(t, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func signRemoteHtlcJobs(t *testing.T, channel *LightningChannel,
+	view *commitment, signingContext input.SigningContext) []lnwire.Sig {
+	t.Helper()
+
+	nextPoint := channel.channelState.RemoteNextRevocation.UnwrapOrFail(t)
+	keyRing := DeriveCommitmentKeys(
+		&nextPoint, lntypes.Remote,
+		channel.channelState.ChanType, &channel.channelState.LocalChanCfg,
+		&channel.channelState.RemoteChanCfg,
+	)
+	var leaseExpiry uint32
+	jobs, _, cancel, err := genRemoteHtlcSigJobs(
+		keyRing, channel.channelState, leaseExpiry, view,
+		signingContext, channel.leafStore,
+	)
+	require.NoError(t, err)
+	defer close(cancel)
+
+	mockSigner, ok := channel.Signer.(*input.MockSigner)
+	require.True(t, ok)
+	bitcoinSigner := input.NewMockSigner(mockSigner.Privkeys, nil)
+	sigs := make([]lnwire.Sig, 0, len(jobs))
+	for _, job := range jobs {
+		sig, err := bitcoinSigner.SignOutputRaw(job.Tx, &job.SignDesc)
+		require.NoError(t, err)
+		wireSig, err := lnwire.NewSigFromSignature(sig)
+		require.NoError(t, err)
+		sigs = append(sigs, wireSig)
+	}
+	return sigs
 }
 
 // addAndReceiveHTLC adds an HTLC as local to the first channel, and as remote

@@ -1234,6 +1234,16 @@ func (d *DefaultDatabaseBuilder) BuildDatabase(
 				migrations[i].MigrationFn = migFn
 			}
 		}
+		for i := range migrations {
+			if migrations[i].Version != 19 {
+				continue
+			}
+			migrations[i].MigrationFn = func(tx *sqlc.Queries) error {
+				return graphdb.ImportPendingLocalEdgesToSQL(
+					ctx, dbs.ChanStateDB.Backend, tx,
+				)
+			}
+		}
 
 		// We need to apply all migrations to the native SQL store
 		// before we can use it.

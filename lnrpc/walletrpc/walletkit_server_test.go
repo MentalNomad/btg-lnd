@@ -234,47 +234,19 @@ func TestLeaseOutputIgnoresRenewalDepthReadError(t *testing.T) {
 	require.Equal(t, 1, controller.legacyCalls)
 }
 
-// TestFundPsbtRequiresCustomLockID verifies confirmation-controlled input
-// leases require an external, caller-specific owner ID.
-func TestFundPsbtRequiresCustomLockID(t *testing.T) {
+// TestFundPsbtCandidateGatePrecedesLockIDValidation verifies PSBT funding is
+// rejected before request processing in the candidate.
+func TestFundPsbtCandidateGatePrecedesLockIDValidation(t *testing.T) {
 	t.Parallel()
 
-	testCases := []struct {
-		name     string
-		lockID   []byte
-		expected string
-	}{
-		{
-			name: "missing",
-			expected: "custom lock ID required for " +
-				"confirmation-controlled",
-		},
-		{
-			name:     "all zero",
-			lockID:   make([]byte, 32),
-			expected: "custom lock ID must not be all zeros",
-		},
-		{
-			name:     "reserved internal",
-			lockID:   chanfunding.LndInternalLockID[:],
-			expected: "reserved custom lock ID cannot be used",
-		},
+	server := &WalletKit{cfg: &Config{}}
+	req := &FundPsbtRequest{
+		InputReleaseAfterSpendConfs: 6,
 	}
+	req.CustomLockId = chanfunding.LndInternalLockID[:]
 
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			server := &WalletKit{cfg: &Config{}}
-			req := &FundPsbtRequest{
-				InputReleaseAfterSpendConfs: 6,
-			}
-			req.CustomLockId = testCase.lockID
-
-			_, err := server.FundPsbt(t.Context(), req)
-			require.ErrorContains(t, err, testCase.expected)
-		})
-	}
+	_, err := server.FundPsbt(t.Context(), req)
+	require.ErrorContains(t, err, "PSBT funding is not enabled")
 }
 
 // TestFundPsbtCoinSelect tests that the coin selection for a PSBT template

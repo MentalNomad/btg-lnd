@@ -51,7 +51,7 @@ const (
 )
 
 var (
-	DefaultLndDir      = btcutil.AppDataDir("lnd", false)
+	DefaultLndDir      = btcutil.AppDataDir("btg-lnd", false)
 	defaultTLSCertPath = filepath.Join(
 		DefaultLndDir, defaultTLSCertFilename,
 	)
@@ -104,6 +104,10 @@ func getClientConn(ctx *cli.Context, skipMacaroons bool) *grpc.ClientConn {
 	profile, err := getGlobalOptions(ctx, skipMacaroons)
 	if err != nil {
 		fatal(fmt.Errorf("could not load global options: %w", err))
+	}
+	if lnd.IsBitcoinAppDataPath(profile.LndDir) {
+		fatal(fmt.Errorf("BTG candidate policy: Bitcoin application data " +
+			"directory cannot be used by lncli"))
 	}
 
 	// Create a dial options array.
@@ -296,6 +300,10 @@ func extractPathArgs(ctx *cli.Context) (string, string, error) {
 	// either be the default, or will have been overwritten by the end
 	// user.
 	lndDir := lncfg.CleanAndExpandPath(ctx.GlobalString("lnddir"))
+	if lnd.IsBitcoinAppDataPath(lndDir) {
+		return "", "", fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"data directory cannot be used by lncli")
+	}
 
 	// If the macaroon path as been manually provided, then we'll only
 	// target the specified file.
@@ -323,6 +331,12 @@ func extractPathArgs(ctx *cli.Context) (string, string, error) {
 	// with custom paths to the TLS cert and macaroon file.
 	if lndDir != DefaultLndDir {
 		tlsCertPath = filepath.Join(lndDir, defaultTLSCertFilename)
+	}
+	if lnd.IsBitcoinAppDataPath(tlsCertPath) ||
+		lnd.IsBitcoinAppDataPath(macPath) {
+
+		return "", "", fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"credentials cannot be read by lncli")
 	}
 
 	return tlsCertPath, macPath, nil

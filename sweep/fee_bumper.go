@@ -1,6 +1,7 @@
 package sweep
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sync"
@@ -47,6 +48,12 @@ var (
 	// ErrInputMissing is returned when a given input no longer exists,
 	// e.g., spending from an orphan tx.
 	ErrInputMissing = errors.New("input no longer exists")
+
+	// ErrNurseryAdmissionUnvalidated prevents publishing a nursery input
+	// until its durable offer generation is checked with the journal write.
+	ErrNurseryAdmissionUnvalidated = errors.New(
+		"nursery admission validation is not configured",
+	)
 
 	// errSpendCheckFailed identifies an inconclusive spend check.
 	errSpendCheckFailed = errors.New("spend check failed")
@@ -144,6 +151,15 @@ func (e BumpEvent) Unknown() bool {
 	return e >= sentinelEvent
 }
 
+// NurseryAdmission binds one Sweeper input to the durable nursery offer and
+// current-instance handoff that supplied it. The publisher must verify this
+// relation against the channel DB before sending a transaction.
+type NurseryAdmission struct {
+	OutPoint   wire.OutPoint
+	Generation chainhash.Hash
+	Token      chainhash.Hash
+}
+
 // BumpRequest is used by the caller to give the Bumper the necessary info to
 // create and manage potential fee bumps for a set of inputs.
 type BumpRequest struct {
@@ -153,6 +169,10 @@ type BumpRequest struct {
 
 	// Inputs is the set of inputs to sweep.
 	Inputs []input.Input
+
+	// NurseryAdmissions carries the immutable nursery provenance for the
+	// inputs that came from the nursery, including through every RBF attempt.
+	NurseryAdmissions []NurseryAdmission
 
 	// DeadlineHeight is the block height at which the tx should be
 	// confirmed.
@@ -341,6 +361,20 @@ type TxPublisherConfig struct {
 	// Wallet is used primarily to publish the tx.
 	Wallet Wallet
 
+	// BeforePublish validates nursery admissions and durably records the
+	// exact signed transaction before any auxiliary notification or wallet
+	// publication. It is required.
+	BeforePublish func(*wire.MsgTx, []NurseryAdmission) error
+
+	// WithPublishPermit validates tagged nursery admissions, commits the
+	// exact signed intent, and invokes the callback once while the current
+	// admission remains valid. The callback spans auxiliary notification and
+	// the synchronous wallet publication attempt. The implementation must
+	// reconcile any failed or uncertain send before allowing a new offer.
+	// If absent, tagged inputs follow BeforePublish and its configured policy.
+	WithPublishPermit func(*wire.MsgTx, []NurseryAdmission,
+		func(*wire.MsgTx) error) error
+
 	// Estimator is used to estimate the fee rate for the new tx based on
 	// its deadline conf target.
 	Estimator chainfee.Estimator
@@ -456,11 +490,23 @@ func (t *TxPublisher) storeInitialRecord(req *BumpRequest) *monitorRecord {
 	// Register the record.
 	record := &monitorRecord{
 		requestID: requestID,
-		req:       req,
+		req:       copyBumpRequest(req),
 	}
 	t.records.Store(requestID, record)
 
 	return record
+}
+
+// copyBumpRequest protects the publisher's input and provenance slices from
+// callers and auxiliary callbacks. The signed transaction and journal
+// validator must still independently check actual transaction inputs.
+func copyBumpRequest(req *BumpRequest) *BumpRequest {
+	owned := *req
+	owned.Inputs = append([]input.Input(nil), req.Inputs...)
+	owned.NurseryAdmissions = append(
+		[]NurseryAdmission(nil), req.NurseryAdmissions...,
+	)
+	return &owned
 }
 
 // updateRecord updates the given record's tx and fee, and saves it in the
@@ -759,9 +805,91 @@ func (t *TxPublisher) handleMissingInputs(r *monitorRecord) *BumpResult {
 // returned here, instead, they will be put inside the `BumpResult` and
 // returned to the caller.
 func (t *TxPublisher) broadcast(record *monitorRecord) (*BumpResult, error) {
-	txid := record.tx.TxHash()
+	if t.cfg.BeforePublish == nil {
+		return nil, errors.New("sweep prepublication recorder is absent")
+	}
+	// Keep the journaled transaction separate from the mutable input that
+	// built it. The auxiliary notifier receives another copy so it cannot
+	// change the bytes subsequently handed to the wallet.
+	tx := record.tx.Copy()
+	admissions := append(
+		[]NurseryAdmission(nil), record.req.NurseryAdmissions...,
+	)
+	if len(admissions) != 0 && t.cfg.WithPublishPermit != nil {
+		// An auxiliary broadcast callback can synchronously reenter
+		// nursery writers. Keep it outside the tagged store permit until
+		// its lock order is qualified.
+		if t.cfg.AuxSweeper.IsSome() {
+			return nil, ErrNurseryAdmissionUnvalidated
+		}
+		var (
+			attempted  bool
+			result     *BumpResult
+			attemptErr error
+		)
+		err := t.cfg.WithPublishPermit(
+			tx.Copy(), admissions,
+			func(journaled *wire.MsgTx) error {
+				if attempted {
+					return ErrNurseryAdmissionUnvalidated
+				}
+				attempted = true
+				if !sameSerializedTx(tx, journaled) {
+					return ErrNurseryAdmissionUnvalidated
+				}
+				result, attemptErr = t.broadcastAttempt(
+					record, journaled.Copy(),
+				)
+				return attemptErr
+			},
+		)
+		// Once the wallet has been called, a hook error cannot be treated
+		// as a prepublication failure. In particular, the RBF caller must
+		// not restore the old monitor record for a replacement that may
+		// already have reached the network.
+		if result != nil {
+			if err != nil {
+				log.Warnf("Publish permit returned an error after "+
+					"wallet attempt for tx %v: %v",
+					result.Tx.TxHash(), err)
+			}
+			return result, nil
+		}
+		if attemptErr != nil {
+			return nil, attemptErr
+		}
+		if err != nil {
+			return nil, fmt.Errorf("record sweep publish intent: %w", err)
+		}
+		return nil, ErrNurseryAdmissionUnvalidated
+	}
+	if err := t.cfg.BeforePublish(tx.Copy(), admissions); err != nil {
+		return nil, fmt.Errorf("record sweep publish intent: %w", err)
+	}
+	return t.broadcastAttempt(record, tx)
+}
 
-	tx := record.tx
+// sameSerializedTx checks witness bytes as well as the txid-bearing fields.
+// TxHash alone is insufficient because witness changes do not change txid.
+func sameSerializedTx(a, b *wire.MsgTx) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	var aBytes, bBytes bytes.Buffer
+	if err := a.Serialize(&aBytes); err != nil {
+		return false
+	}
+	if err := b.Serialize(&bBytes); err != nil {
+		return false
+	}
+	return bytes.Equal(aBytes.Bytes(), bBytes.Bytes())
+}
+
+func (t *TxPublisher) broadcastAttempt(record *monitorRecord,
+	tx *wire.MsgTx) (*BumpResult, error) {
+
+	record.tx = tx
+	txid := tx.TxHash()
 	log.Debugf("Publishing sweep tx %v, num_inputs=%v, height=%v",
 		txid, len(tx.TxIn), t.currentHeight.Load())
 
@@ -769,7 +897,8 @@ func (t *TxPublisher) broadcast(record *monitorRecord) (*BumpResult, error) {
 	// present of this new broadcast attempt.
 	err := fn.MapOptionZ(t.cfg.AuxSweeper, func(aux AuxSweeper) error {
 		return aux.NotifyBroadcast(
-			record.req, tx, record.fee, record.outpointToTxIndex,
+			copyBumpRequest(record.req), tx.Copy(), record.fee,
+			record.outpointToTxIndex,
 		)
 	})
 	if err != nil {
@@ -801,7 +930,7 @@ func (t *TxPublisher) broadcast(record *monitorRecord) (*BumpResult, error) {
 
 	result := &BumpResult{
 		Event:     event,
-		Tx:        record.tx,
+		Tx:        tx,
 		Fee:       record.fee,
 		FeeRate:   record.feeFunction.FeeRate(),
 		Err:       err,
@@ -1383,11 +1512,16 @@ func (t *TxPublisher) createAndPublishTx(
 
 	// The tx has been created without any errors, we now register a new
 	// record by overwriting the same requestID.
+	previous := *r
 	record := t.updateRecord(r, sweepCtx)
 
 	// Attempt to broadcast this new tx.
 	result, err := t.broadcast(record)
 	if err != nil {
+		// The prepublication barrier (or auxiliary notification) failed
+		// before Wallet was called. Keep monitoring the prior attempt.
+		*r = previous
+		t.records.Store(r.requestID, r)
 		log.Infof("Failed to broadcast replacement tx %v: %v",
 			sweepCtx.tx.TxHash(), err)
 

@@ -7,6 +7,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -14,6 +15,30 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBTGFundingWitnessRequiresAllForkID(t *testing.T) {
+	goodSig := []byte{0x30, 0x01, 0x01, 0x41}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, wire.TxWitness{
+		[]byte{}, goodSig, goodSig, []byte{txscript.OP_TRUE},
+	}))
+	activationHeight := uint32(1)
+	ctx := input.NewSigningContext(&chaincfg.Params{
+		BTGActivationHeight: &activationHeight,
+	})
+	require.True(t, ctx.IsBTG())
+	require.NoError(t, validateBTGFundingWitness(tx))
+
+	for _, sig := range [][]byte{
+		{0x30, 0x01, 0x01, byte(txscript.SigHashAll)},
+		{0x30, 0x01, 0x01, byte(txscript.SigHashNone | txscript.SigHashForkID)},
+		{},
+	} {
+		bad := tx.Copy()
+		bad.TxIn[0].Witness[2] = sig
+		require.Error(t, validateBTGFundingWitness(bad))
+	}
+}
 
 var (
 	aliceKey = chainhash.Hash{

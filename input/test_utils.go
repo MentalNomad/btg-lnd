@@ -53,6 +53,11 @@ type MockSigner struct {
 	*MusigSessionManager
 }
 
+// SigningContext exposes the test signer's configured digest mode.
+func (m *MockSigner) SigningContext() SigningContext {
+	return NewSigningContext(m.NetParams)
+}
+
 // NewMockSigner returns a new instance of the MockSigner given a set of
 // backing private keys.
 func NewMockSigner(privKeys []*btcec.PrivateKey,
@@ -147,6 +152,19 @@ func (m *MockSigner) SignOutputRaw(tx *wire.MsgTx,
 		}
 
 		return sig, nil
+	}
+
+	if m.NetParams != nil && m.NetParams.BTGActivationHeight != nil {
+		context := NewSigningContext(m.NetParams)
+		digest, err := context.CalcWitnessSigHash(
+			signDesc.WitnessScript, signDesc.SigHashes,
+			signDesc.HashType, tx, signDesc.InputIndex,
+			signDesc.Output.Value,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return ecdsa.Sign(privKey, digest), nil
 	}
 
 	sig, err := txscript.RawTxInWitnessSignature(

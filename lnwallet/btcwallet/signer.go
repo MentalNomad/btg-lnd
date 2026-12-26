@@ -1,6 +1,8 @@
 package btcwallet
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -17,6 +19,12 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwallet"
 )
+
+// SigningContext returns the immutable digest regime selected when this
+// wallet signer was configured.
+func (b *BtcWallet) SigningContext() input.SigningContext {
+	return b.signingContext
+}
 
 // FetchOutpointInfo queries for the WalletController's knowledge of the passed
 // outpoint. If the base wallet determines this output is under its control,
@@ -278,6 +286,9 @@ func maybeTweakPrivKey(signDesc *input.SignDescriptor,
 // This is a part of the WalletController interface.
 func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (input.Signature, error) {
+	if b.signingContext.IsBTG() {
+		return b.signOutputRawBTG(tx, signDesc)
+	}
 
 	witnessScript := signDesc.WitnessScript
 
@@ -379,6 +390,62 @@ func (b *BtcWallet) SignOutputRaw(tx *wire.MsgTx,
 // This is a part of the WalletController interface.
 func (b *BtcWallet) ComputeInputScript(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (*input.Script, error) {
+	if signDesc == nil {
+		return nil, fmt.Errorf("sign descriptor is nil")
+	}
+	hashType := signDesc.HashType
+	if b.signingContext.IsBTG() {
+		var err error
+		hashType, err = b.signingContext.EffectiveHashType(hashType)
+		if err != nil {
+			return nil, err
+		}
+		if tx == nil {
+			return nil, fmt.Errorf("BTG wallet input transaction is nil")
+		}
+		if signDesc.Output == nil {
+			return nil, fmt.Errorf("BTG wallet input output is nil")
+		}
+		if signDesc.SignMethod != input.WitnessV0SignMethod ||
+			len(signDesc.TapTweak) != 0 {
+
+			return nil, fmt.Errorf("BTG wallet input signing only " +
+				"supports SegWit-v0")
+		}
+		if signDesc.InputIndex < 0 ||
+			signDesc.InputIndex >= len(tx.TxIn) ||
+			tx.TxIn[signDesc.InputIndex] == nil {
+
+			return nil, fmt.Errorf("BTG wallet input index is invalid")
+		}
+		if signDesc.Output.Value < 0 {
+			return nil, fmt.Errorf("BTG wallet input amount is negative")
+		}
+		if signDesc.SigHashes == nil {
+			return nil, fmt.Errorf("BTG wallet input sighash cache is nil")
+		}
+		if !txscript.IsPayToWitnessPubKeyHash(signDesc.Output.PkScript) &&
+			!txscript.IsPayToScriptHash(signDesc.Output.PkScript) {
+
+			return nil, fmt.Errorf("BTG wallet input signing only " +
+				"supports native or nested P2WPKH")
+		}
+		if b.wallet == nil {
+			return nil, fmt.Errorf("BTG wallet input signer is unavailable")
+		}
+		if err := validateSigningContextParams(
+			b.netParams, b.wallet.ChainParams(),
+		); err != nil {
+			return nil, err
+		}
+		if b.signingContext.IsBTG() != input.NewSigningContext(
+			b.netParams,
+		).IsBTG() {
+
+			return nil, fmt.Errorf("BTG wallet signing context changed " +
+				"after construction")
+		}
+	}
 
 	// If a tweak (single or double) is specified, then we'll need to use
 	// this tweak to derive the final private key to be used for signing
@@ -390,7 +457,7 @@ func (b *BtcWallet) ComputeInputScript(tx *wire.MsgTx,
 	// Let the wallet compute the input script now.
 	witness, sigScript, err := b.wallet.ComputeInputScript(
 		tx, signDesc.Output, signDesc.InputIndex, signDesc.SigHashes,
-		signDesc.HashType, privKeyTweaker,
+		hashType, privKeyTweaker,
 	)
 	if err != nil {
 		return nil, err
@@ -400,6 +467,170 @@ func (b *BtcWallet) ComputeInputScript(tx *wire.MsgTx,
 		Witness:   witness,
 		SigScript: sigScript,
 	}, nil
+}
+
+// signOutputRawBTG signs only a committed SegWit-v0 input using the explicit
+// BTG ForkID digest. All descriptor and transaction checks happen before key
+// derivation; the returned DER signature remains detached from its 0x41
+// witness byte, matching input.Signature's existing contract.
+func (b *BtcWallet) signOutputRawBTG(tx *wire.MsgTx,
+	signDesc *input.SignDescriptor) (input.Signature, error) {
+	if tx == nil || signDesc == nil || signDesc.Output == nil {
+		return nil, fmt.Errorf("BTG signing requires transaction and output")
+	}
+	if signDesc.SignMethod != input.WitnessV0SignMethod ||
+		len(signDesc.TapTweak) != 0 {
+
+		return nil, fmt.Errorf("BTG signing only supports SegWit-v0")
+	}
+	if signDesc.InputIndex < 0 || signDesc.InputIndex >= len(tx.TxIn) ||
+		tx.TxIn[signDesc.InputIndex] == nil {
+
+		return nil, fmt.Errorf("BTG signing input index is invalid")
+	}
+	if signDesc.Output.Value < 0 {
+		return nil, fmt.Errorf("BTG signing output amount is negative")
+	}
+	if signDesc.SigHashes == nil {
+		return nil, fmt.Errorf("BTG signing requires transaction sighash cache")
+	}
+
+	effectiveType, err := b.signingContext.EffectiveHashType(
+		signDesc.HashType,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	scriptCode, witnessProgram, err := candidateWitnessScriptCode(signDesc)
+	if err != nil {
+		return nil, err
+	}
+
+	// Fetch and tweak the key only after descriptor/output commitments have
+	// been checked. For P2WPKH, also ensure the final tweaked key matches the
+	// committed witness program.
+	privKey, err := b.fetchPrivKey(&signDesc.KeyDesc)
+	if err != nil {
+		return nil, err
+	}
+	return signCandidateWitnessV0(
+		b.signingContext, effectiveType, tx, signDesc, scriptCode,
+		witnessProgram, privKey,
+	)
+}
+
+// signCandidateWitnessV0 signs a structurally validated candidate input with
+// the supplied untweaked key. Keeping this seam independent of wallet key
+// lookup permits direct signature-contract tests.
+func signCandidateWitnessV0(context input.SigningContext,
+	effectiveType txscript.SigHashType, tx *wire.MsgTx,
+	signDesc *input.SignDescriptor, scriptCode, witnessProgram []byte,
+	privKey *btcec.PrivateKey) (input.Signature, error) {
+	if privKey == nil {
+		return nil, fmt.Errorf("BTG signing key is nil")
+	}
+	var err error
+	privKey, err = maybeTweakPrivKey(signDesc, privKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(witnessProgram) == 20 && !bytes.Equal(
+		btcutil.Hash160(privKey.PubKey().SerializeCompressed()),
+		witnessProgram,
+	) {
+
+		return nil, fmt.Errorf("BTG signing key does not match P2WPKH program")
+	}
+
+	digest, err := context.CalcWitnessSigHash(
+		scriptCode, signDesc.SigHashes, effectiveType, tx,
+		signDesc.InputIndex, signDesc.Output.Value,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return ecdsa.Sign(privKey, digest), nil
+}
+
+// candidateWitnessScriptCode validates native or nested v0 descriptor
+// commitments and returns the BIP143 scriptCode and committed witness
+// program. For P2WPKH, the descriptor carries its witness program and the
+// scriptCode is expanded to the corresponding P2PKH script.
+func candidateWitnessScriptCode(desc *input.SignDescriptor) (
+	[]byte, []byte, error) {
+	pkScript := desc.Output.PkScript
+	witnessScript := desc.WitnessScript
+	var witnessProgramScript []byte
+
+	switch {
+	case txscript.IsPayToWitnessPubKeyHash(pkScript),
+		txscript.IsPayToWitnessScriptHash(pkScript):
+		witnessProgramScript = pkScript
+
+	case txscript.IsPayToScriptHash(pkScript):
+		// A nested P2WPKH descriptor stores the redeem witness program.
+		if txscript.IsPayToWitnessPubKeyHash(witnessScript) {
+			witnessProgramScript = witnessScript
+		} else {
+			// A nested P2WSH output commits to the witnessScript's hash.
+			witnessHash := sha256.Sum256(witnessScript)
+			witnessProgramScript, _ = txscript.NewScriptBuilder().
+				AddOp(txscript.OP_0).AddData(witnessHash[:]).Script()
+		}
+		if len(witnessProgramScript) == 0 ||
+			!bytes.Equal(btcutil.Hash160(witnessProgramScript), pkScript[2:22]) {
+
+			return nil, nil, fmt.Errorf("BTG nested witness program does " +
+				"not match P2SH output")
+		}
+
+	default:
+		return nil, nil, fmt.Errorf("BTG signing only supports native or " +
+			"nested SegWit-v0 outputs")
+	}
+
+	version, program, err := txscript.ExtractWitnessProgramInfo(
+		witnessProgramScript,
+	)
+	if err != nil || version != 0 {
+		return nil, nil, fmt.Errorf("BTG signing requires a v0 witness " +
+			"program")
+	}
+
+	switch len(program) {
+	case 20:
+		// For native inputs this also catches descriptors that try to
+		// substitute a different script program. Nested inputs carry that
+		// same program as the redeem script.
+		if !txscript.IsPayToWitnessPubKeyHash(witnessProgramScript) ||
+			!bytes.Equal(witnessScript, witnessProgramScript) {
+
+			return nil, nil, fmt.Errorf("BTG P2WPKH descriptor program " +
+				"does not match output")
+		}
+		scriptCode, err := txscript.NewScriptBuilder().
+			AddOp(txscript.OP_DUP).AddOp(txscript.OP_HASH160).
+			AddData(program).AddOp(txscript.OP_EQUALVERIFY).
+			AddOp(txscript.OP_CHECKSIG).Script()
+		if err != nil {
+			return nil, nil, err
+		}
+		return scriptCode, program, nil
+
+	case 32:
+		witnessHash := sha256.Sum256(witnessScript)
+		if !bytes.Equal(witnessHash[:], program) {
+			return nil, nil, fmt.Errorf("BTG P2WSH descriptor script " +
+				"does not match output")
+		}
+		return witnessScript, nil, nil
+
+	default:
+		return nil, nil, fmt.Errorf("BTG signing requires a standard v0 " +
+			"witness program")
+	}
 }
 
 // A compile time check to ensure that BtcWallet implements the Signer

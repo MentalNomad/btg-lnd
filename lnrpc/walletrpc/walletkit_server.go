@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -291,29 +290,21 @@ func New(cfg *Config) (*WalletKit, lnrpc.MacaroonPerms, error) {
 	// check to see if we need to create it or not. If stateless_init is set
 	// then we don't write the macaroons.
 	macFilePath := cfg.WalletKitMacPath
-	if cfg.MacService != nil && !cfg.MacService.StatelessInit &&
-		!lnrpc.FileExists(macFilePath) {
-
-		log.Infof("Baking macaroons for WalletKit RPC Server at: %v",
-			macFilePath)
-
-		// At this point, we know that the wallet kit macaroon doesn't
-		// yet, exist, so we need to create it with the help of the
-		// main macaroon service.
-		walletKitMac, err := cfg.MacService.NewMacaroon(
-			context.Background(), macaroons.DefaultRootKeyID,
-			macaroonOps...,
-		)
+	if cfg.MacService != nil && !cfg.MacService.StatelessInit {
+		err := macaroons.EnsurePrivateFile(macFilePath,
+			func() ([]byte, error) {
+				log.Infof("Baking macaroons for WalletKit RPC Server at: %v",
+					macFilePath)
+				walletKitMac, err := cfg.MacService.NewMacaroon(
+					context.Background(), macaroons.DefaultRootKeyID,
+					macaroonOps...,
+				)
+				if err != nil {
+					return nil, err
+				}
+				return walletKitMac.M().MarshalBinary()
+			})
 		if err != nil {
-			return nil, nil, err
-		}
-		walletKitMacBytes, err := walletKitMac.M().MarshalBinary()
-		if err != nil {
-			return nil, nil, err
-		}
-		err = os.WriteFile(macFilePath, walletKitMacBytes, 0644)
-		if err != nil {
-			_ = os.Remove(macFilePath)
 			return nil, nil, err
 		}
 	}
@@ -688,7 +679,7 @@ func (w *WalletKit) NextAddr(ctx context.Context,
 			"address: %v", req.Type)
 
 	case AddressType_TAPROOT_PUBKEY:
-		addrType = lnwallet.TaprootPubkey
+		return nil, fmt.Errorf("Taproot wallet addresses are not enabled in the BTG candidate")
 	}
 
 	addr, err := w.cfg.Wallet.NewAddress(addrType, req.Change, account)
@@ -921,6 +912,11 @@ func (w *WalletKit) SendOutputs(ctx context.Context,
 			PkScript: output.PkScript,
 		})
 		totalOutputValue += output.Value
+	}
+	if err := lnwallet.ValidateBTGCandidateRecipientOutputs(
+		w.cfg.ChainParams, outputsToCreate,
+	); err != nil {
+		return nil, err
 	}
 
 	// Then, we'll extract the minimum number of confirmations that each
@@ -1222,6 +1218,9 @@ func (w *WalletKit) prepareSweepParams(in *BumpFeeRequest,
 
 	// Find the existing budget used for this input. Note that this value
 	// must be greater than zero.
+	if isTaprootSweepWitness(inp.WitnessType) {
+		return sweep.Params{}, false, fmt.Errorf("Taproot wallet sweeps are not enabled in the BTG candidate")
+	}
 	budget := inp.Params.Budget
 
 	// Set the new budget if specified. If a new deadline delta is
@@ -1267,6 +1266,27 @@ func (w *WalletKit) prepareSweepParams(in *BumpFeeRequest,
 		"params=%v, new params=%v", op, inp.Params, params)
 
 	return params, ok, nil
+}
+
+func isTaprootSweepWitness(witnessType input.WitnessType) bool {
+	standardType, ok := witnessType.(input.StandardWitnessType)
+	if !ok {
+		return false
+	}
+
+	return standardType >= input.TaprootPubKeySpend &&
+		standardType <= input.TaprootCommitmentRevokeFinal
+}
+
+func validateCandidateForceCloseSweeps(
+	pending []*sweep.PendingInputResponse) error {
+	for _, pendingInput := range pending {
+		if isTaprootSweepWitness(pendingInput.WitnessType) {
+			return fmt.Errorf("Taproot wallet sweeps are not enabled in the BTG candidate")
+		}
+	}
+
+	return nil
 }
 
 // BumpFee allows bumping the fee rate of an arbitrary input. A fee preference
@@ -1443,6 +1463,9 @@ func (w *WalletKit) BumpForceCloseFee(_ context.Context,
 	if len(anchors) == 0 {
 		return nil, fmt.Errorf("unable to find pending anchor outputs")
 	}
+	if err := validateCandidateForceCloseSweeps(anchors); err != nil {
+		return nil, err
+	}
 
 	// Filter all relevant anchor sweeps and update the sweep request.
 	for _, anchor := range anchors {
@@ -1507,6 +1530,9 @@ func (w *WalletKit) sweepNewInput(op *wire.OutPoint, currentHeight uint32,
 	utxo, err := w.cfg.Wallet.FetchOutpointInfo(op)
 	if err != nil {
 		return err
+	}
+	if utxo.AddressType == lnwallet.TaprootPubkey {
+		return fmt.Errorf("Taproot wallet sweeps are not enabled in the BTG candidate")
 	}
 
 	// We're only able to bump the fee of unconfirmed transactions.
@@ -1691,6 +1717,7 @@ func (w *WalletKit) LabelTransaction(ctx context.Context,
 // an error on the caller's side.
 func (w *WalletKit) FundPsbt(_ context.Context,
 	req *FundPsbtRequest) (*FundPsbtResponse, error) {
+	return nil, fmt.Errorf("PSBT funding is not enabled in the BTG candidate")
 
 	var customLockID *wtxmgr.LockID
 	if len(req.CustomLockId) > 0 {
@@ -2506,6 +2533,7 @@ func addrTypeFromChangeAddressType(
 // incomplete will be skipped.
 func (w *WalletKit) SignPsbt(_ context.Context, req *SignPsbtRequest) (
 	*SignPsbtResponse, error) {
+	return nil, fmt.Errorf("PSBT signing is not enabled in the BTG candidate")
 
 	packet, err := psbt.NewFromRawBytes(
 		bytes.NewReader(req.FundedPsbt), false,
@@ -2563,6 +2591,7 @@ func (w *WalletKit) SignPsbt(_ context.Context, req *SignPsbtRequest) (
 // unlock/release any locked UTXOs in case of an error in this method.
 func (w *WalletKit) FinalizePsbt(_ context.Context,
 	req *FinalizePsbtRequest) (*FinalizePsbtResponse, error) {
+	return nil, fmt.Errorf("PSBT finalization is not enabled in the BTG candidate")
 
 	// We'll assume the PSBT was funded by the default account unless
 	// otherwise specified.
@@ -2811,6 +2840,7 @@ const defaultXCreateAccountAddrType = AddressType_TAPROOT_PUBKEY
 // all be scoped to it by name.
 func (w *WalletKit) XCreateAccount(_ context.Context,
 	req *XCreateAccountRequest) (*XCreateAccountResponse, error) {
+	return nil, fmt.Errorf("named wallet accounts are not enabled in the BTG candidate")
 
 	// Kept behind an explicit acknowledgement while recovery cannot find
 	// these accounts: funds held in one are not rediscovered by a
@@ -3199,6 +3229,12 @@ func (w *WalletKit) ImportAccount(_ context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if addrType == nil {
+		return nil, fmt.Errorf("an address type must be specified for account import in the BTG candidate")
+	}
+	if *addrType == waddrmgr.TaprootPubKey {
+		return nil, fmt.Errorf("Taproot wallet imports are not enabled in the BTG candidate")
+	}
 
 	accountProps, extAddrs, intAddrs, err := w.cfg.Wallet.ImportAccount(
 		req.Name, accountPubKey, mkfp, addrType, req.DryRun,
@@ -3258,6 +3294,9 @@ func (w *WalletKit) ImportPublicKey(_ context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if addrType != nil && *addrType == waddrmgr.TaprootPubKey {
+		return nil, fmt.Errorf("Taproot wallet imports are not enabled in the BTG candidate")
+	}
 
 	if err := w.cfg.Wallet.ImportPublicKey(pubKey, *addrType); err != nil {
 		return nil, err
@@ -3278,6 +3317,7 @@ func (w *WalletKit) ImportPublicKey(_ context.Context,
 // funding PSBTs. Only tracking the balance and UTXOs is currently supported.
 func (w *WalletKit) ImportTapscript(_ context.Context,
 	req *ImportTapscriptRequest) (*ImportTapscriptResponse, error) {
+	return nil, fmt.Errorf("Taproot wallet imports are not enabled in the BTG candidate")
 
 	internalKey, err := schnorr.ParsePubKey(req.InternalPublicKey)
 	if err != nil {

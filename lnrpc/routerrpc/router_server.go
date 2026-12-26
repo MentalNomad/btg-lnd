@@ -5,7 +5,6 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -218,29 +217,21 @@ func New(cfg *Config) (*Server, lnrpc.MacaroonPerms, error) {
 	// to see if we need to create it or not. If stateless_init is set
 	// then we don't write the macaroons.
 	macFilePath := cfg.RouterMacPath
-	if cfg.MacService != nil && !cfg.MacService.StatelessInit &&
-		!lnrpc.FileExists(macFilePath) {
-
-		log.Infof("Making macaroons for Router RPC Server at: %v",
-			macFilePath)
-
-		// At this point, we know that the router macaroon doesn't yet,
-		// exist, so we need to create it with the help of the main
-		// macaroon service.
-		routerMac, err := cfg.MacService.NewMacaroon(
-			context.Background(), macaroons.DefaultRootKeyID,
-			macaroonOps...,
-		)
+	if cfg.MacService != nil && !cfg.MacService.StatelessInit {
+		err := macaroons.EnsurePrivateFile(macFilePath,
+			func() ([]byte, error) {
+				log.Infof("Making macaroons for Router RPC Server at: %v",
+					macFilePath)
+				routerMac, err := cfg.MacService.NewMacaroon(
+					context.Background(), macaroons.DefaultRootKeyID,
+					macaroonOps...,
+				)
+				if err != nil {
+					return nil, err
+				}
+				return routerMac.M().MarshalBinary()
+			})
 		if err != nil {
-			return nil, nil, err
-		}
-		routerMacBytes, err := routerMac.M().MarshalBinary()
-		if err != nil {
-			return nil, nil, err
-		}
-		err = os.WriteFile(macFilePath, routerMacBytes, 0644)
-		if err != nil {
-			_ = os.Remove(macFilePath)
 			return nil, nil, err
 		}
 	}

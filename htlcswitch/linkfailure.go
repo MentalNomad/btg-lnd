@@ -57,6 +57,11 @@ const (
 	// time, or that an update has been sent/received while the channel is
 	// quiesced.
 	ErrStfuViolation
+
+	// ErrBTGFundingLocation means local chain data no longer permits new
+	// adds on this channel. Keep it off the peer Error whitelist: a remote
+	// implementation might force close on receipt of an Error message.
+	ErrBTGFundingLocation
 )
 
 // LinkFailureAction is an enum-like type that describes the action that should
@@ -130,6 +135,8 @@ func (e LinkFailureError) Error() string {
 		return "non-fatal circuit map error"
 	case ErrStfuViolation:
 		return "quiescence protocol executed improperly"
+	case ErrBTGFundingLocation:
+		return "BTG funding location unavailable"
 	default:
 		return "unknown error"
 	}

@@ -6,6 +6,7 @@ package autopilotrpc
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"sync/atomic"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -200,6 +201,9 @@ func (s *Server) Status(ctx context.Context,
 // NOTE: Part of the AutopilotServer interface.
 func (s *Server) ModifyStatus(_ context.Context,
 	in *ModifyStatusRequest) (*ModifyStatusResponse, error) {
+	if in.Enable {
+		return nil, fmt.Errorf("autopilot is not enabled in the BTG candidate")
+	}
 
 	log.Debugf("Setting agent enabled=%v", in.Enable)
 

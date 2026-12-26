@@ -61,6 +61,17 @@ var BitcoinRegTestNetParams = BitcoinNetParams{
 	CoinType: keychain.CoinTypeTestnet,
 }
 
+// BTGRegressionNetParams couples the local BTG regtest address and wallet
+// parameters with the btcd RPC-port convention used by chainregistry. Its
+// bitcoind backend subtracts two to reach Bitcoin Core's regtest RPC port 18443.
+// Genesis and P2P magic intentionally remain shared historical values; they
+// do not provide chain separation on their own.
+var BTGRegressionNetParams = BitcoinNetParams{
+	Params:   &bitcoinCfg.BTGRegressionNetParams,
+	RPCPort:  "18445",
+	CoinType: keychain.CoinTypeTestnet,
+}
+
 // IsTestnet tests if the given params correspond to a testnet parameter
 // configuration.
 func IsTestnet(params *BitcoinNetParams) bool {

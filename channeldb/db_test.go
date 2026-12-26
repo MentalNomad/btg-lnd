@@ -1,6 +1,7 @@
 package channeldb
 
 import (
+	"bytes"
 	"image/color"
 	"math"
 	"math/rand"
@@ -14,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
+	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
@@ -294,7 +296,7 @@ func genRandomChannelShell() (*ChannelShell, error) {
 	chanStatus := ChanStatusDefault | ChanStatusRestored
 
 	var shaChainPriv [32]byte
-	if _, err := rand.Read(testPriv[:]); err != nil {
+	if _, err := rand.Read(shaChainPriv[:]); err != nil {
 		return nil, err
 	}
 	revRoot, err := chainhash.NewHash(shaChainPriv[:])
@@ -360,6 +362,75 @@ func TestRestoreChannelShells(t *testing.T) {
 	if err := cdb.RestoreChannelShells(channelShell); err != nil {
 		t.Fatalf("unable to restore channel shell: %v", err)
 	}
+	// Replaying the same SCB must preserve the existing restored shell.
+	require.NoError(t, cdb.RestoreChannelShells(channelShell))
+	conflictingShell := *channelShell
+	conflictingChannel := *channelShell.Chan
+	conflictingChannel.Capacity++
+	conflictingShell.Chan = &conflictingChannel
+	require.ErrorIs(
+		t, cdb.RestoreChannelShells(&conflictingShell), ErrChanAlreadyExists,
+		"a conflicting SCB must not overwrite a restored channel",
+	)
+	require.ErrorIs(
+		t, cdb.RestoreChannelShells(&conflictingShell),
+		ErrRestoredShellConflict,
+	)
+	for name, change := range map[string]func(*OpenChannel){
+		"local key": func(ch *OpenChannel) {
+			ch.LocalChanCfg.PaymentBasePoint.Index++
+		},
+		"revocation root": func(ch *OpenChannel) {
+			var differentRoot chainhash.Hash
+			differentRoot[0] = 1
+			ch.RevocationProducer = shachain.NewRevocationProducer(
+				differentRoot,
+			)
+		},
+		"CSV delay": func(ch *OpenChannel) {
+			ch.LocalChanCfg.CsvDelay++
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			conflict := *channelShell
+			channel := *channelShell.Chan
+			change(&channel)
+			conflict.Chan = &channel
+			require.ErrorIs(
+				t, cdb.RestoreChannelShells(&conflict),
+				ErrChanAlreadyExists,
+			)
+		})
+	}
+	batchShell, err := genRandomChannelShell()
+	require.NoError(t, err)
+	require.ErrorIs(
+		t, cdb.RestoreChannelShells(batchShell, &conflictingShell),
+		ErrChanAlreadyExists,
+		"a conflicting later shell must roll back the batch",
+	)
+	_, err = cdb.FetchChannel(batchShell.Chan.FundingOutpoint)
+	require.ErrorIs(t, err, ErrChannelNotFound)
+	require.NoError(t, cdb.RestoreChannelShells(channelShell, batchShell))
+	allShells, err := cdb.FetchAllChannels()
+	require.NoError(t, err)
+	require.Len(t, allShells, 2)
+	liveChannels, err := cdb.FetchAllOpenChannels()
+	require.NoError(t, err)
+	require.Empty(t, liveChannels, "restored shells are not live channels")
+	activeChannel := createTestChannel(t, cdb)
+	activeShell := &ChannelShell{
+		Chan: activeChannel, NodeAddrs: []net.Addr{defaultAddr},
+	}
+	require.ErrorIs(
+		t, cdb.RestoreChannelShells(activeShell), ErrChanAlreadyExists,
+		"SCB replay must not replace an active channel",
+	)
+	require.ErrorIs(t, cdb.RestoreChannelShells(activeShell),
+		ErrRestoredShellConflict)
+	active, err := cdb.FetchChannel(activeShell.Chan.FundingOutpoint)
+	require.NoError(t, err)
+	require.False(t, active.HasChanStatus(ChanStatusRestored))
 
 	// Now that the channel has been inserted, we'll attempt to query for
 	// it to ensure we can properly locate it via various means.
@@ -424,6 +495,37 @@ func TestRestoreChannelShells(t *testing.T) {
 		t.Fatalf("addr mismatch: expected %v, got %v",
 			linkNode.Addresses, channelShell.NodeAddrs)
 	}
+}
+
+func TestRestoreChannelShellsRejectsMissingIndexes(t *testing.T) {
+	fullDB, err := MakeTestDB(t)
+	require.NoError(t, err)
+	cdb := fullDB.ChannelStateDB()
+	shell, err := genRandomChannelShell()
+	require.NoError(t, err)
+	require.NoError(t, cdb.RestoreChannelShells(shell))
+
+	var outpoint bytes.Buffer
+	require.NoError(t, graphdb.WriteOutpoint(
+		&outpoint, &shell.Chan.FundingOutpoint,
+	))
+	chanID := lnwire.NewChanIDFromOutPoint(shell.Chan.FundingOutpoint)
+	require.NoError(t, kvdb.Update(cdb.backend, func(tx kvdb.RwTx) error {
+		if err := tx.ReadWriteBucket(outpointBucket).Delete(
+			outpoint.Bytes(),
+		); err != nil {
+			return err
+		}
+		return tx.ReadWriteBucket(chanIDBucket).Delete(chanID[:])
+	}, func() {}))
+	require.ErrorIs(t, cdb.RestoreChannelShells(shell), ErrChanAlreadyExists)
+	require.ErrorIs(t, cdb.RestoreChannelShells(shell),
+		ErrRestoredShellConflict)
+	require.NoError(t, kvdb.View(cdb.backend, func(tx kvdb.RTx) error {
+		require.Nil(t, tx.ReadBucket(outpointBucket).Get(outpoint.Bytes()))
+		require.Nil(t, tx.ReadBucket(chanIDBucket).Get(chanID[:]))
+		return nil
+	}, func() {}))
 }
 
 // TestAbandonChannel tests that the AbandonChannel method is able to properly

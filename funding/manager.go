@@ -1098,6 +1098,11 @@ func (f *Manager) advanceFundingState(channel *channeldb.OpenChannel,
 	updateChan chan<- *lnrpc.OpenStatusUpdate) {
 
 	defer f.wg.Done()
+	if channel.IsOffchainDisabled() {
+		log.Warnf("Refusing funding-state advancement for non-active "+
+			"ChannelPoint(%v)", channel.FundingOutpoint)
+		return
+	}
 
 	// If the channel is still pending we must wait for the funding
 	// transaction to confirm.
@@ -1124,7 +1129,9 @@ func (f *Manager) advanceFundingState(channel *channeldb.OpenChannel,
 
 	// We create the state-machine object which wraps the database state.
 	lnChannel, err := lnwallet.NewLightningChannel(
-		nil, channel, nil, chanOpts...,
+		nil, channel, nil, append(chanOpts, lnwallet.WithSigningContext(
+			input.NewSigningContext(&f.cfg.Wallet.Cfg.NetParams),
+		))...,
 	)
 	if err != nil {
 		log.Errorf("Unable to create LightningChannel(%v): %v",
@@ -1811,6 +1818,14 @@ func (f *Manager) fundeeProcessOpenChannel(peer lnpeer.Peer,
 				shutdownScript = script
 			},
 		)
+	}
+	if len(shutdownScript) > 0 && !lnwallet.ValidateUpfrontShutdown(
+		shutdownScript, &f.cfg.Wallet.Cfg.NetParams,
+	) {
+		f.failFundingFlow(
+			peer, cid, fmt.Errorf("only SegWit-v0 upfront shutdown scripts are enabled in the BTG candidate"),
+		)
+		return
 	}
 
 	// Check whether the peer supports upfront shutdown, and get a new
@@ -4132,6 +4147,12 @@ func (f *Manager) handleChannelReady(peer lnpeer.Peer,
 
 		return
 	}
+	if channel.IsOffchainDisabled() {
+		f.handleChannelReadyBarriers.Delete(msg.ChanID)
+		log.Warnf("Ignoring channel_ready for non-active "+
+			"ChannelID(%v)", chanID)
+		return
+	}
 
 	// If the RemoteNextRevocation is set, then the channel has
 	// already been fully established and we've processed channel_ready
@@ -4321,6 +4342,11 @@ func (f *Manager) processChannelReady(peer lnpeer.Peer,
 	if err != nil {
 		log.Errorf("Unable to locate ChannelID(%v), cannot complete "+
 			"funding", chanID)
+		return
+	}
+	if channel.IsOffchainDisabled() {
+		log.Warnf("Ignoring channel_ready for non-active "+
+			"ChannelID(%v)", chanID)
 		return
 	}
 
@@ -4994,6 +5020,12 @@ func (f *Manager) handleInitFundingMsg(msg *InitFundingMsg) {
 				shutdownScript = script
 			},
 		)
+	}
+	if len(shutdownScript) > 0 && !lnwallet.ValidateUpfrontShutdown(
+		shutdownScript, &f.cfg.Wallet.Cfg.NetParams,
+	) {
+		msg.Err <- fmt.Errorf("only SegWit-v0 upfront shutdown scripts are enabled in the BTG candidate")
+		return
 	}
 
 	// Check whether the peer supports upfront shutdown, and get an address

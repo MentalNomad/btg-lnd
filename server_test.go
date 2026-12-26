@@ -15,6 +15,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBTGCandidateOutboundPeerPolicy(t *testing.T) {
+	t.Parallel()
+
+	private := &net.TCPAddr{IP: net.ParseIP("10.0.0.2"), Port: 9735}
+	loopback := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 9735}
+	public := &net.TCPAddr{IP: net.ParseIP("8.8.8.8"), Port: 9735}
+
+	require.NoError(t, validateCandidatePeerAddress(private))
+	require.NoError(t, validateCandidatePeerAddress(loopback))
+	require.ErrorContains(
+		t, validateCandidatePeerAddress(public), "not a private IP",
+	)
+	require.ErrorContains(
+		t, validateCandidatePeerAddress(&net.UnixAddr{}),
+		"not a private IP",
+	)
+
+	// The raw hostname is rejected before ResolveTCPAddr can perform DNS.
+	_, err := parseAddr("peer.example:9735", &tor.ClearNet{})
+	require.ErrorContains(t, err, "not a private IP")
+
+	// Both persistent reconnects (noiseDial) and restored/direct connection
+	// requests (ConnectToPeer) share the same pre-dial check.
+	_, err = noiseDial(nil, nil, 0)(
+		&lnwire.NetAddress{Address: public},
+	)
+	require.ErrorContains(t, err, "not a private IP")
+	err = (&server{}).ConnectToPeer(
+		&lnwire.NetAddress{Address: public}, true, time.Second,
+	)
+	require.ErrorContains(t, err, "not a private IP")
+}
+
 func TestValidatePeerAlias(t *testing.T) {
 	t.Parallel()
 

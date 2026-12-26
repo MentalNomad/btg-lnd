@@ -13,6 +13,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -119,15 +120,25 @@ var (
 func CreateTestChannels(t *testing.T, chanType channeldb.ChannelType,
 	dbModifiers ...channeldb.OptionModifier) (*LightningChannel,
 	*LightningChannel, error) {
+	return createTestChannelsWithSigningContexts(
+		t, chanType, input.SigningContext{}, input.SigningContext{},
+		dbModifiers...,
+	)
+}
+
+func createTestChannelsWithSigningContexts(t *testing.T,
+	chanType channeldb.ChannelType, aliceContext, bobContext input.SigningContext,
+	dbModifiers ...channeldb.OptionModifier) (*LightningChannel,
+	*LightningChannel, error) {
 
 	channelCapacity, err := btcutil.NewAmount(testChannelCapacity)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	return createTestChannels(
+	return createTestChannelsWithParams(
 		t, chanType, channelCapacity, channelCapacity/2, 6000,
-		dbModifiers...,
+		aliceContext, bobContext, dbModifiers...,
 	)
 }
 
@@ -136,6 +147,19 @@ func CreateTestChannels(t *testing.T, chanType channeldb.ChannelType,
 func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 	channelCapacity, aliceBalanceBeforeFees btcutil.Amount,
 	feePerKw chainfee.SatPerKWeight,
+	dbModifiers ...channeldb.OptionModifier) (*LightningChannel,
+	*LightningChannel, error) {
+
+	return createTestChannelsWithParams(
+		t, chanType, channelCapacity, aliceBalanceBeforeFees, feePerKw,
+		input.SigningContext{}, input.SigningContext{}, dbModifiers...,
+	)
+}
+
+func createTestChannelsWithParams(t *testing.T, chanType channeldb.ChannelType,
+	channelCapacity, aliceBalanceBeforeFees btcutil.Amount,
+	feePerKw chainfee.SatPerKWeight,
+	aliceContext, bobContext input.SigningContext,
 	dbModifiers ...channeldb.OptionModifier) (*LightningChannel,
 	*LightningChannel, error) {
 
@@ -369,8 +393,17 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 		bobChannelState.TapscriptRoot = someRoot
 	}
 
-	aliceSigner := input.NewMockSigner(aliceKeys, nil)
-	bobSigner := input.NewMockSigner(bobKeys, nil)
+	paramsForContext := func(context input.SigningContext) *chaincfg.Params {
+		if !context.IsBTG() {
+			return nil
+		}
+		activationHeight := uint32(1)
+		return &chaincfg.Params{BTGActivationHeight: &activationHeight}
+	}
+	aliceSigner := input.NewMockSigner(aliceKeys,
+		paramsForContext(aliceContext))
+	bobSigner := input.NewMockSigner(bobKeys,
+		paramsForContext(bobContext))
 
 	// TODO(roasbeef): make mock version of pre-image store
 
@@ -381,6 +414,7 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 		aliceSigner, aliceChannelState, alicePool,
 		WithLeafStore(&MockAuxLeafStore{}),
 		WithAuxSigner(auxSigner),
+		WithSigningContext(aliceContext),
 	)
 	if err != nil {
 		return nil, nil, err
@@ -397,6 +431,7 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 		bobSigner, bobChannelState, bobPool,
 		WithLeafStore(&MockAuxLeafStore{}),
 		WithAuxSigner(auxSigner),
+		WithSigningContext(bobContext),
 	)
 	if err != nil {
 		return nil, nil, err

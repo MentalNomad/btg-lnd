@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lntypes"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,6 +84,54 @@ func assertEngineExecution(t *testing.T, testNum int, valid bool,
 
 	t.Log(debugBuf.String())
 	t.Fatalf("%v spend test case #%v execution ended with: %v", validity, testNum, vmErr)
+}
+
+func TestSpendMultiSigWithHashType(t *testing.T) {
+	keyA, _ := btcec.PrivKeyFromBytes([]byte{1})
+	keyB, _ := btcec.PrivKeyFromBytes([]byte{2})
+	digest := make([]byte, 32)
+	sigA := ecdsa.Sign(keyA, digest)
+	sigB := ecdsa.Sign(keyB, digest)
+	script := []byte{txscript.OP_TRUE}
+
+	btgWitness := SpendMultiSigWithHashType(
+		script, keyA.PubKey().SerializeCompressed(), sigA,
+		keyB.PubKey().SerializeCompressed(), sigB,
+		txscript.SigHashAll|txscript.SigHashForkID,
+	)
+	require.Equal(t, byte(txscript.SigHashAll|txscript.SigHashForkID),
+		btgWitness[1][len(btgWitness[1])-1])
+	require.Equal(t, byte(txscript.SigHashAll|txscript.SigHashForkID),
+		btgWitness[2][len(btgWitness[2])-1])
+
+	bitcoinWitness := SpendMultiSig(
+		script, keyA.PubKey().SerializeCompressed(), sigA,
+		keyB.PubKey().SerializeCompressed(), sigB,
+	)
+	require.Equal(t, byte(txscript.SigHashAll),
+		bitcoinWitness[1][len(bitcoinWitness[1])-1])
+	require.Equal(t, byte(txscript.SigHashAll),
+		bitcoinWitness[2][len(bitcoinWitness[2])-1])
+}
+
+func TestHtlcSecondLevelSpendUsesDescriptorHashType(t *testing.T) {
+	key, _ := btcec.PrivKeyFromBytes([]byte{1})
+	sig := ecdsa.Sign(key, make([]byte, 32))
+	signer := &MockInputSigner{}
+	signer.On("SignOutputRaw", mock.Anything, mock.Anything).
+		Return(sig, nil).Once()
+
+	desc := &SignDescriptor{
+		HashType:      txscript.SigHashAll | txscript.SigHashForkID,
+		WitnessScript: []byte{txscript.OP_TRUE},
+	}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(&wire.TxIn{})
+	witness, err := HtlcSecondLevelSpend(signer, desc, tx)
+	require.NoError(t, err)
+	require.Equal(t, byte(txscript.SigHashAll|txscript.SigHashForkID),
+		witness[0][len(witness[0])-1])
+	signer.AssertExpectations(t)
 }
 
 // TestRevocationKeyDerivation tests that given a public key, and a revocation

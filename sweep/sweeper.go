@@ -37,6 +37,18 @@ var (
 	// it is/has already been stopped.
 	ErrSweeperShuttingDown = errors.New("utxo sweeper shutting down")
 
+	// ErrSweepWithdrawalUncertain means Sweeper cannot prove that the
+	// requested in-memory admission has never entered a publish batch.
+	ErrSweepWithdrawalUncertain = errors.New("sweep withdrawal uncertain")
+
+	// ErrSweepAdmissionUncertain means a tagged nursery input could not be
+	// accepted as a new admission in this collector instance.
+	ErrSweepAdmissionUncertain = errors.New("sweep admission uncertain")
+
+	// ErrSweepWithdrawn is sent to listeners after a never-submitted input
+	// generation has been withdrawn from the Sweeper collector.
+	ErrSweepWithdrawn = errors.New("sweep withdrawn before submission")
+
 	// DefaultDeadlineDelta defines a default deadline delta (1 week) to be
 	// used when sweeping inputs with no deadline pressure.
 	DefaultDeadlineDelta = int32(1008)
@@ -44,6 +56,16 @@ var (
 
 // Params contains the parameters that control the sweeping process.
 type Params struct {
+	// AdmissionToken identifies one caller-owned admission to this Sweeper
+	// instance. It does not attest to earlier processes or network exposure.
+	// Other sweep callers leave it unset.
+	AdmissionToken fn.Option[chainhash.Hash]
+
+	// NurseryGeneration identifies the durable offer that authorized this
+	// input. It must be paired with AdmissionToken. Until generation
+	// validation is wired into publication, the server refuses such sweeps.
+	NurseryGeneration fn.Option[chainhash.Hash]
+
 	// ExclusiveGroup is an identifier that, if set, ensures this input is
 	// swept in a transaction by itself, and not batched with any other
 	// inputs.
@@ -174,6 +196,12 @@ type RBFInfo struct {
 // sweeping.
 type SweeperInput struct {
 	input.Input
+
+	// admissionToken is the immutable owner of this instance's first offer.
+	// Once another offer or parameter update touches this outpoint, a
+	// never-submitted withdrawal cannot identify one exclusive owner.
+	admissionToken    fn.Option[chainhash.Hash]
+	withdrawAmbiguous bool
 
 	// state tracks the current state of the input.
 	state SweepState
@@ -326,6 +354,14 @@ type updateResp struct {
 	err        error
 }
 
+// withdrawReq asks the collector to prove that a specific admission has
+// never entered a publish batch before removing it.
+type withdrawReq struct {
+	input    wire.OutPoint
+	token    chainhash.Hash
+	response chan error
+}
+
 // UtxoSweeper is responsible for sweeping outputs back into the wallet
 type UtxoSweeper struct {
 	started uint32 // To be used atomically.
@@ -347,7 +383,8 @@ type UtxoSweeper struct {
 
 	// updateReqs is a channel that will be sent requests by external
 	// callers who wish to bump the fee rate of a given input.
-	updateReqs chan *updateReq
+	updateReqs   chan *updateReq
+	withdrawReqs chan *withdrawReq
 
 	// inputs is the total set of inputs the UtxoSweeper has been requested
 	// to sweep.
@@ -359,6 +396,9 @@ type UtxoSweeper struct {
 
 	quit chan struct{}
 	wg   sync.WaitGroup
+	// collectorDone closes on every collector exit, including a fatal
+	// registration error that leaves quit open.
+	collectorDone chan struct{}
 
 	// currentHeight is the best known height of the main chain. This is
 	// updated whenever a new block epoch is received.
@@ -374,6 +414,11 @@ var _ chainio.Consumer = (*UtxoSweeper)(nil)
 
 // UtxoSweeperConfig contains dependencies of UtxoSweeper.
 type UtxoSweeperConfig struct {
+	// OnNurseryAdmission binds a new tagged collector input to its
+	// caller-owned fresh marker before the collector can batch it. A nil
+	// callback refuses tagged admissions.
+	OnNurseryAdmission func(NurseryAdmission) error
+
 	// GenSweepScript generates a P2WKH script belonging to the wallet where
 	// funds can be swept.
 	GenSweepScript func() fn.Result[lnwallet.AddrWithKey]
@@ -441,6 +486,7 @@ type sweepInputMessage struct {
 	input      input.Input
 	params     Params
 	resultChan chan Result
+	accepted   chan error
 }
 
 // New returns a new Sweeper instance.
@@ -450,8 +496,10 @@ func New(cfg *UtxoSweeperConfig) *UtxoSweeper {
 		newInputs:         make(chan *sweepInputMessage),
 		spendChan:         make(chan *chainntnfs.SpendDetail),
 		updateReqs:        make(chan *updateReq),
+		withdrawReqs:      make(chan *withdrawReq),
 		pendingSweepsReqs: make(chan *pendingSweepsReq),
 		quit:              make(chan struct{}),
+		collectorDone:     make(chan struct{}),
 		inputs:            make(InputsMap),
 		bumpRespChan:      make(chan *bumpResp, 100),
 	}
@@ -522,6 +570,10 @@ func (s *UtxoSweeper) Name() string {
 // Because it is an interface and we don't know what is exactly behind it, we
 // cannot make a local copy in sweeper.
 //
+// Tagged nursery requests return only after the collector has accepted a new
+// input and registered its spend notification. This acknowledgement does not
+// prove a canonical chain or any prior-process publication state.
+//
 // TODO(yy): make sure the caller is using the Result chan.
 func (s *UtxoSweeper) SweepInput(inp input.Input,
 	params Params) (chan Result, error) {
@@ -530,6 +582,17 @@ func (s *UtxoSweeper) SweepInput(inp input.Input,
 		inp.SignDesc() == nil {
 
 		return nil, errors.New("nil input received")
+	}
+	tagged := params.NurseryGeneration.IsSome() ||
+		params.AdmissionToken.IsSome()
+	if tagged && (params.NurseryGeneration.IsNone() ||
+		params.AdmissionToken.IsNone() ||
+		params.NurseryGeneration.UnwrapOr(chainhash.Hash{}) ==
+			(chainhash.Hash{}) ||
+		params.AdmissionToken.UnwrapOr(chainhash.Hash{}) ==
+			(chainhash.Hash{})) {
+
+		return nil, ErrSweepAdmissionUncertain
 	}
 
 	absoluteTimeLock, _ := inp.RequiredLockTime()
@@ -545,15 +608,90 @@ func (s *UtxoSweeper) SweepInput(inp input.Input,
 		params:     params,
 		resultChan: make(chan Result, 1),
 	}
+	if tagged {
+		sweeperInput.accepted = make(chan error, 1)
+	}
 
 	// Deliver input to the main event loop.
 	select {
 	case s.newInputs <- sweeperInput:
 	case <-s.quit:
 		return nil, ErrSweeperShuttingDown
+	case <-s.collectorDone:
+		return nil, ErrSweepAdmissionUncertain
+	}
+	if tagged {
+		select {
+		case err := <-sweeperInput.accepted:
+			if err != nil {
+				return nil, err
+			}
+		case <-s.quit:
+			return nil, ErrSweeperShuttingDown
+		case <-s.collectorDone:
+			select {
+			case err := <-sweeperInput.accepted:
+				if err != nil {
+					return nil, err
+				}
+				return sweeperInput.resultChan, nil
+			default:
+				return nil, ErrSweepAdmissionUncertain
+			}
+		}
 	}
 
 	return sweeperInput.resultChan, nil
+}
+
+// WithdrawAdmissionIfUnsubmitted removes an exact in-memory admission only
+// when the collector can prove it has never entered a publish batch in this
+// Sweeper instance. Prior processes and network transactions remain outside
+// this proof. An unknown, replaced, previously spent, queued-for-publish or
+// published input is uncertain, not a successful cancellation.
+func (s *UtxoSweeper) WithdrawAdmissionIfUnsubmitted(op wire.OutPoint,
+	token chainhash.Hash) error {
+
+	req := &withdrawReq{
+		input:    op,
+		token:    token,
+		response: make(chan error, 1),
+	}
+	select {
+	case s.withdrawReqs <- req:
+	case <-s.quit:
+		return ErrSweeperShuttingDown
+	case <-s.collectorDone:
+		return ErrSweepWithdrawalUncertain
+	}
+	select {
+	case err := <-req.response:
+		return err
+	case <-s.quit:
+		return ErrSweeperShuttingDown
+	case <-s.collectorDone:
+		return ErrSweepWithdrawalUncertain
+	}
+}
+
+// handleWithdrawReq runs only on the collector. Its Init check is sufficient
+// because batching and the handoff to Bumper also run on that collector.
+func (s *UtxoSweeper) handleWithdrawReq(req *withdrawReq) error {
+	pi, ok := s.inputs[req.input]
+	ownerMatches := false
+	if ok {
+		pi.admissionToken.WhenSome(func(owner chainhash.Hash) {
+			ownerMatches = owner == req.token
+		})
+	}
+	if !ownerMatches || pi.withdrawAmbiguous || pi.rbf.IsSome() ||
+		pi.state != Init || pi.publishAttempts != 0 {
+
+		return ErrSweepWithdrawalUncertain
+	}
+	s.signalResult(pi, Result{Err: ErrSweepWithdrawn})
+	delete(s.inputs, req.input)
+	return nil
 }
 
 // removeConflictSweepDescendants removes any transactions from the wallet that
@@ -644,6 +782,7 @@ func (s *UtxoSweeper) removeConflictSweepDescendants(
 // notifications and counts down to publication of the sweep tx.
 func (s *UtxoSweeper) collector() {
 	defer s.wg.Done()
+	defer close(s.collectorDone)
 
 	for {
 		// Clean inputs, which will remove inputs that are swept,
@@ -658,6 +797,12 @@ func (s *UtxoSweeper) collector() {
 		// a listener to spend and schedule a sweep.
 		case input := <-s.newInputs:
 			err := s.handleNewInput(input)
+			if input.accepted != nil {
+				input.accepted <- err
+			}
+			if errors.Is(err, ErrSweepAdmissionUncertain) {
+				continue
+			}
 			if err != nil {
 				log.Criticalf("Unable to handle new input: %v",
 					err)
@@ -702,6 +847,9 @@ func (s *UtxoSweeper) collector() {
 				inputs := s.updateSweeperInputs()
 				s.sweepPendingInputs(inputs)
 			}
+
+		case req := <-s.withdrawReqs:
+			req.response <- s.handleWithdrawReq(req)
 
 		case resp := <-s.bumpRespChan:
 			// Handle the bump event.
@@ -831,6 +979,11 @@ func (s *UtxoSweeper) signalResult(pi *SweeperInput, result Result) {
 // sweep takes a set of preselected inputs, creates a sweep tx and publishes
 // the tx. The output address is only marked as used if the publish succeeds.
 func (s *UtxoSweeper) sweep(set InputSet) error {
+	admissions, err := set.NurseryAdmissions()
+	if err != nil {
+		return fmt.Errorf("collect nursery admissions: %w", err)
+	}
+
 	// Generate an output script if there isn't an unused script available.
 	if s.currentOutputScript.IsNone() {
 		addr, err := s.cfg.GenSweepScript().Unpack()
@@ -854,13 +1007,14 @@ func (s *UtxoSweeper) sweep(set InputSet) error {
 	// publisher will then take over and start monitoring the tx for
 	// potential fee bump.
 	req := &BumpRequest{
-		Inputs:          set.Inputs(),
-		Budget:          set.Budget(),
-		DeadlineHeight:  set.DeadlineHeight(),
-		DeliveryAddress: sweepAddr,
-		MaxFeeRate:      s.cfg.MaxFeeRate.FeePerKWeight(),
-		StartingFeeRate: set.StartingFeeRate(),
-		Immediate:       set.Immediate(),
+		Inputs:            set.Inputs(),
+		NurseryAdmissions: admissions,
+		Budget:            set.Budget(),
+		DeadlineHeight:    set.DeadlineHeight(),
+		DeliveryAddress:   sweepAddr,
+		MaxFeeRate:        s.cfg.MaxFeeRate.FeePerKWeight(),
+		StartingFeeRate:   set.StartingFeeRate(),
+		Immediate:         set.Immediate(),
 		// TODO(yy): pass the strategy here.
 	}
 
@@ -1169,17 +1323,20 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	// Create the updated parameters struct. Leave the exclusive group
 	// unchanged.
 	newParams := Params{
-		StartingFeeRate: req.params.StartingFeeRate,
-		Immediate:       req.params.Immediate,
-		Budget:          req.params.Budget,
-		DeadlineHeight:  req.params.DeadlineHeight,
-		ExclusiveGroup:  sweeperInput.params.ExclusiveGroup,
+		AdmissionToken:    sweeperInput.params.AdmissionToken,
+		NurseryGeneration: sweeperInput.params.NurseryGeneration,
+		StartingFeeRate:   req.params.StartingFeeRate,
+		Immediate:         req.params.Immediate,
+		Budget:            req.params.Budget,
+		DeadlineHeight:    req.params.DeadlineHeight,
+		ExclusiveGroup:    sweeperInput.params.ExclusiveGroup,
 	}
 
 	log.Debugf("Updating parameters for %v(state=%v) from (%v) to (%v)",
 		req.input, sweeperInput.state, sweeperInput.params, newParams)
 
 	sweeperInput.params = newParams
+	sweeperInput.withdrawAmbiguous = true
 
 	// We need to reset the state so this input will be attempted again by
 	// our sweeper.
@@ -1246,12 +1403,30 @@ func (s *UtxoSweeper) handleNewInput(input *sweepInputMessage) error {
 	outpoint := input.input.OutPoint()
 	pi, pending := s.inputs[outpoint]
 	if pending {
+		if input.params.NurseryGeneration.IsSome() ||
+			input.params.AdmissionToken.IsSome() ||
+			pi.params.NurseryGeneration.IsSome() ||
+			pi.params.AdmissionToken.IsSome() ||
+			pi.admissionToken.IsSome() {
+
+			if input.accepted == nil {
+				input.resultChan <- Result{
+					Err: ErrSweepAdmissionUncertain,
+				}
+			}
+			return ErrSweepAdmissionUncertain
+		}
 		log.Infof("Already has pending input %v received, old params: "+
 			"%v, new params %v", outpoint, pi.params, input.params)
 
 		s.handleExistingInput(input, pi)
 
 		return nil
+	}
+	if input.params.NurseryGeneration.IsSome() &&
+		s.cfg.OnNurseryAdmission == nil {
+
+		return ErrSweepAdmissionUncertain
 	}
 
 	// This is a new input, and we want to query the mempool to see if this
@@ -1263,11 +1438,12 @@ func (s *UtxoSweeper) handleNewInput(input *sweepInputMessage) error {
 	// the passed in result channel. If this input is offered for sweep
 	// again, the result channel will be appended to this slice.
 	pi = &SweeperInput{
-		state:     Init,
-		listeners: []chan Result{input.resultChan},
-		Input:     input.input,
-		params:    input.params,
-		rbf:       rbfInfo,
+		state:          Init,
+		listeners:      []chan Result{input.resultChan},
+		Input:          input.input,
+		params:         input.params,
+		admissionToken: input.params.AdmissionToken,
+		rbf:            rbfInfo,
 	}
 
 	// Set the starting fee rate if a previous sweeping tx is found.
@@ -1303,6 +1479,25 @@ func (s *UtxoSweeper) handleNewInput(input *sweepInputMessage) error {
 	}
 
 	pi.ntfnRegCancel = cancel
+	if input.params.NurseryGeneration.IsSome() {
+		admission := NurseryAdmission{
+			OutPoint: outpoint,
+			Generation: input.params.NurseryGeneration.UnwrapOr(
+				chainhash.Hash{},
+			),
+			Token: input.params.AdmissionToken.UnwrapOr(
+				chainhash.Hash{},
+			),
+		}
+		if err := s.cfg.OnNurseryAdmission(admission); err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			delete(s.inputs, outpoint)
+			return fmt.Errorf("%w: %v",
+				ErrSweepAdmissionUncertain, err)
+		}
+	}
 
 	return nil
 }
@@ -1375,6 +1570,10 @@ func (s *UtxoSweeper) decideRBFInfo(
 // It will overwrite the params of the old input with the new ones.
 func (s *UtxoSweeper) handleExistingInput(input *sweepInputMessage,
 	oldInput *SweeperInput) {
+	// Even a duplicate token cannot prove that the newly appended listener
+	// belongs to the same nursery handoff. Preserve the first owner, but
+	// conservatively refuse a later withdrawal of this shared outpoint.
+	oldInput.withdrawAmbiguous = true
 
 	// Before updating the input details, check if a previous exclusive
 	// group was set. In case the same input is registered again, the

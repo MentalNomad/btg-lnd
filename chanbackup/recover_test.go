@@ -3,10 +3,12 @@ package chanbackup
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/lnencrypt"
 	"github.com/stretchr/testify/require"
 )
@@ -21,6 +23,33 @@ type mockChannelRestorer struct {
 	fail bool
 
 	callCount int
+}
+
+type errorChannelRestorer struct{ err error }
+
+func (m errorChannelRestorer) RestoreChansFromSingles(...Single) error {
+	return m.err
+}
+
+func TestRecoverReportsRestoredShellConflict(t *testing.T) {
+	t.Parallel()
+
+	backups := []Single{{}}
+	connector := &mockPeerConnector{}
+	conflict := fmt.Errorf("%w: %w", channeldb.ErrRestoredShellConflict,
+		channeldb.ErrChanAlreadyExists)
+	count, err := Recover(backups, errorChannelRestorer{conflict}, connector)
+	require.Zero(t, count)
+	require.ErrorIs(t, err, channeldb.ErrRestoredShellConflict)
+	require.ErrorIs(t, err, channeldb.ErrChanAlreadyExists)
+	require.Zero(t, connector.callCount)
+
+	// Retain the historical handling of the bare duplicate sentinel.
+	count, err = Recover(backups,
+		errorChannelRestorer{channeldb.ErrChanAlreadyExists}, connector)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.Zero(t, connector.callCount)
 }
 
 func (m *mockChannelRestorer) RestoreChansFromSingles(...Single) error {

@@ -57,6 +57,9 @@ type ResolutionMsg struct {
 // function closures and interface that required to arbitrate on-chain
 // contracts for a particular chain.
 type ChainArbitratorConfig struct {
+	// SigningContext is copied from the active network parameters and selects
+	// chain-specific SegWit-v0 digest rules for channel resolution.
+	SigningContext input.SigningContext
 	// ChainHash is the chain that this arbitrator is to operate within.
 	ChainHash chainhash.Hash
 
@@ -367,7 +370,7 @@ func (a *arbChannel) NewAnchorResolutions() (*lnwallet.AnchorResolutions,
 	})
 
 	chanMachine, err := lnwallet.NewLightningChannel(
-		a.c.cfg.Signer, channel, nil, chanOpts...,
+		a.c.cfg.Signer, channel, nil, append(chanOpts, lnwallet.WithSigningContext(a.c.cfg.SigningContext))...,
 	)
 	if err != nil {
 		return nil, err
@@ -422,7 +425,7 @@ func (a *arbChannel) ForceCloseChan() (*wire.MsgTx, error) {
 	// Finally, we'll force close the channel completing
 	// the force close workflow.
 	chanMachine, err := lnwallet.NewLightningChannel(
-		a.c.cfg.Signer, channel, nil, chanOpts...,
+		a.c.cfg.Signer, channel, nil, append(chanOpts, lnwallet.WithSigningContext(a.c.cfg.SigningContext))...,
 	)
 	if err != nil {
 		return nil, err
@@ -1188,10 +1191,11 @@ func (c *ChainArbitrator) WatchNewChannel(newChan *channeldb.OpenChannel) error 
 	// that we detect any relevant on chain events.
 	chainWatcher, err := newChainWatcher(
 		chainWatcherConfig{
-			chanState: newChan,
-			notifier:  c.cfg.Notifier,
-			signer:    c.cfg.Signer,
-			isOurAddr: c.cfg.IsOurAddress,
+			signingContext: c.cfg.SigningContext,
+			chanState:      newChan,
+			notifier:       c.cfg.Notifier,
+			signer:         c.cfg.Signer,
+			isOurAddr:      c.cfg.IsOurAddress,
 			contractBreach: func(
 				retInfo *lnwallet.BreachRetribution) error {
 
@@ -1375,6 +1379,7 @@ func (c *ChainArbitrator) loadOpenChannels() error {
 		notifyEarlyClose := c.cfg.NotifyEarlyClosedChannel
 		chainWatcher, err := newChainWatcher(
 			chainWatcherConfig{
+				signingContext:       c.cfg.SigningContext,
 				chanState:            channel,
 				notifier:             c.cfg.Notifier,
 				signer:               c.cfg.Signer,

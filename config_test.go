@@ -3,8 +3,12 @@ package lnd
 import (
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/htlcswitch"
 	"github.com/lightningnetwork/lnd/lncfg"
@@ -18,6 +22,158 @@ var (
 	testPassword     = "testpassword"
 	redactedPassword = "[redacted]"
 )
+
+func TestBTGCandidateConfigPolicy(t *testing.T) {
+	t.Parallel()
+
+	t.Run("candidate defaults are private regtest", func(t *testing.T) {
+		cfg := DefaultConfig()
+		require.True(t, cfg.NoNetBootstrap)
+		require.True(t, cfg.Bitcoin.RegTest)
+		require.Equal(t, "bolt", cfg.DB.Backend)
+		require.Same(t, &chaincfg.BTGRegressionNetParams, cfg.ActiveNetParams.Params)
+		require.NoError(t, validateBTGCandidateConfig(&cfg))
+	})
+
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		err    string
+	}{
+		{
+			name: "non-regtest network",
+			mutate: func(cfg *Config) {
+				cfg.Bitcoin.RegTest = false
+				cfg.Bitcoin.MainNet = true
+			},
+			err: "only --bitcoin.regtest is supported",
+		},
+		{
+			name: "non-Core backend",
+			mutate: func(cfg *Config) {
+				cfg.Bitcoin.Node = btcdBackendName
+			},
+			err: "only the Core-backed bitcoind backend is supported",
+		},
+		{
+			name: "missing database configuration",
+			mutate: func(cfg *Config) {
+				cfg.DB = nil
+			},
+			err: "only the Bolt database backend is supported",
+		},
+		{
+			name: "SQLite KV database backend",
+			mutate: func(cfg *Config) {
+				cfg.DB.Backend = "sqlite"
+			},
+			err: "only the Bolt database backend is supported",
+		},
+		{
+			name: "Postgres KV database backend",
+			mutate: func(cfg *Config) {
+				cfg.DB.Backend = "postgres"
+			},
+			err: "only the Bolt database backend is supported",
+		},
+		{
+			name: "etcd KV database backend",
+			mutate: func(cfg *Config) {
+				cfg.DB.Backend = "etcd"
+			},
+			err: "only the Bolt database backend is supported",
+		},
+		{
+			name: "anchors explicitly enabled",
+			mutate: func(cfg *Config) {
+				cfg.ProtocolOptions.NoAnchors = false
+			},
+			err: "anchor commitments are not enabled",
+		},
+		{
+			name: "external signer enabled",
+			mutate: func(cfg *Config) {
+				cfg.RemoteSigner.Enable = true
+			},
+			err: "remote signing is not enabled",
+		},
+		{
+			name: "Neutrino peer added",
+			mutate: func(cfg *Config) {
+				cfg.NeutrinoMode.AddPeers = []string{"127.0.0.1:9735"}
+			},
+			err: "Neutrino peer and header sources are not enabled",
+		},
+		{
+			name: "public peer address",
+			mutate: func(cfg *Config) {
+				cfg.AddPeers = []string{
+					"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798@203.0.113.5:9735",
+				}
+			},
+			err: "not a private IP address",
+		},
+		{
+			name: "network bootstrap enabled",
+			mutate: func(cfg *Config) {
+				cfg.NoNetBootstrap = false
+			},
+			err: "automatic graph and network bootstrapping are disabled",
+		},
+	}
+
+	t.Run("valid private lightning peer address", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.AddPeers = []string{
+			"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798@127.0.0.1:9735",
+		}
+		require.NoError(t, validateBTGCandidateConfig(&cfg))
+	})
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			test.mutate(&cfg)
+			err := validateBTGCandidateConfig(&cfg)
+			require.ErrorContains(t, err, test.err)
+		})
+	}
+}
+
+func TestBTGCandidateDefaultDirectory(t *testing.T) {
+	bitcoinDir := btcutil.AppDataDir("lnd", false)
+	bitcoinCliDir := btcutil.AppDataDir("lncli", false)
+	require.NotEqual(t, bitcoinDir, DefaultLndDir)
+	require.True(t, IsBitcoinLndPath(bitcoinDir))
+	require.True(t, IsBitcoinLndPath(filepath.Join(bitcoinDir, "data")))
+	require.False(t, IsBitcoinLndPath(DefaultLndDir))
+	require.True(t, IsBitcoinLncliPath(bitcoinCliDir))
+	require.True(t, IsBitcoinLncliPath(
+		filepath.Join(bitcoinCliDir, "profiles.json"),
+	))
+	require.False(t, IsBitcoinLncliPath(DefaultLndDir))
+	require.True(t, IsBitcoinAppDataPath(
+		btcutil.AppDataDir("bitcoin", false),
+	))
+	require.True(t, IsBitcoinAppDataPath(bitcoinDir))
+	require.True(t, IsBitcoinAppDataPath(bitcoinCliDir))
+	require.False(t, IsBitcoinAppDataPath(DefaultLndDir))
+}
+
+func TestBTGCandidateDirectoryAliases(t *testing.T) {
+	root := t.TempDir()
+	bitcoinDir := filepath.Join(root, "bitcoin-lnd")
+	require.NoError(t, os.Mkdir(bitcoinDir, 0700))
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(bitcoinDir, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	require.True(t, isWithinDir(alias, bitcoinDir))
+	require.True(t, isWithinDir(
+		filepath.Join(alias, "data", "chain"), bitcoinDir,
+	))
+	require.False(t, isWithinDir(filepath.Join(root, "other"), bitcoinDir))
+}
 
 // TestConfigToFlatMap tests that the configToFlatMap function works as
 // expected on the default configuration.

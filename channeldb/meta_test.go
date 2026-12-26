@@ -668,7 +668,16 @@ func TestInitChannelDBCreatesMissingTopLevelBuckets(t *testing.T) {
 			DbVersionNumber: LatestDBVersion(),
 		}
 
-		return putMeta(meta, tx)
+		if err := putMeta(meta, tx); err != nil {
+			return err
+		}
+		if err := putNurseryProvenance(
+			tx, NurseryProvenanceLegacy,
+		); err != nil {
+			return err
+		}
+		_, err := tx.CreateTopLevelBucket(nurseryJournalBucketKey)
+		return err
 	}, func() {})
 	require.NoError(t, err)
 
@@ -687,6 +696,102 @@ func TestInitChannelDBCreatesMissingTopLevelBuckets(t *testing.T) {
 		return nil
 	}, func() {})
 	require.NoError(t, err)
+}
+
+// TestCreateWithBackendMigratesFutureBuckets verifies initialization leaves
+// buckets absent until the migration that owns their creation runs.
+func TestCreateWithBackendMigratesFutureBuckets(t *testing.T) {
+	t.Parallel()
+
+	dbPath := makeDBBeforeBucketMigrations(t)
+	backend, cleanup, err := kvdb.GetTestBackend(dbPath, "cdb")
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	db, err := CreateWithBackend(backend)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	meta, err := db.FetchMeta()
+	require.NoError(t, err)
+	require.Equal(t, LatestDBVersion(), meta.DbVersionNumber)
+
+	err = db.View(func(tx kvdb.RTx) error {
+		for _, bucket := range bucketsCreatedAfterVersion13() {
+			require.NotNil(t, tx.ReadBucket(bucket), string(bucket))
+		}
+
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+}
+
+// TestCreateWithBackendDryRunLeavesFutureBucketsAbsent checks that a dry-run
+// migration rolls back both the version update and its bucket creations.
+func TestCreateWithBackendDryRunLeavesFutureBucketsAbsent(t *testing.T) {
+	t.Parallel()
+
+	dbPath := makeDBBeforeBucketMigrations(t)
+	backend, cleanup, err := kvdb.GetTestBackend(dbPath, "cdb")
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	_, err = CreateWithBackend(backend, OptionDryRunMigration(true))
+	require.ErrorIs(t, err, ErrDryRunMigrationOK)
+
+	readBackend, readCleanup, err := kvdb.GetTestBackend(dbPath, "cdb")
+	require.NoError(t, err)
+	t.Cleanup(readCleanup)
+	err = kvdb.View(readBackend, func(tx kvdb.RTx) error {
+		meta := &Meta{}
+		require.NoError(t, FetchMeta(meta, tx))
+		require.Equal(t, uint32(13), meta.DbVersionNumber)
+
+		for _, bucket := range bucketsCreatedAfterVersion13() {
+			require.Nil(t, tx.ReadBucket(bucket), string(bucket))
+		}
+
+		return nil
+	}, func() {})
+	require.NoError(t, err)
+}
+
+// makeDBBeforeBucketMigrations creates an empty schema-13 DB without buckets
+// owned by migrations 14, 17, 18, 19, 22, and 28.
+func makeDBBeforeBucketMigrations(t *testing.T) string {
+	t.Helper()
+	dbPath := t.TempDir()
+	backend, cleanup, err := kvdb.GetTestBackend(dbPath, "cdb")
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.NoError(t, initChannelDB(backend))
+
+	err = kvdb.Update(backend, func(tx kvdb.RwTx) error {
+		for _, bucket := range bucketsCreatedAfterVersion13() {
+			if err := tx.DeleteTopLevelBucket(bucket); err != nil {
+				return err
+			}
+		}
+
+		return putMeta(&Meta{DbVersionNumber: 13}, tx)
+	}, func() {})
+	require.NoError(t, err)
+	require.NoError(t, backend.Close())
+
+	return dbPath
+}
+
+func bucketsCreatedAfterVersion13() [][]byte {
+	return [][]byte{
+		payAddrIndexBucket,
+		closeSummaryBucket,
+		peersBucket,
+		outpointBucket,
+		setIDIndexBucket,
+		chanIDBucket,
+	}
 }
 
 // TestMissingDBVersionRunsWaitingProofMigration asserts that a DB initialized
@@ -713,6 +818,11 @@ func TestMissingDBVersionRunsWaitingProofMigration(t *testing.T) {
 	err = kvdb.Update(backend, func(tx kvdb.RwTx) error {
 		_, err := tx.CreateTopLevelBucket(metaBucket)
 		if err != nil {
+			return err
+		}
+		if _, err := tx.CreateTopLevelBucket(
+			nurseryJournalBucketKey,
+		); err != nil {
 			return err
 		}
 

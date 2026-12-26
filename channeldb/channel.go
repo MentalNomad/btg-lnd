@@ -1279,6 +1279,16 @@ func (c *OpenChannel) HasChanStatus(status ChannelStatus) bool {
 	return c.hasChanStatus(status)
 }
 
+// IsOffchainDisabled reports whether the channel is no longer in its ordinary
+// active state. Such a channel can still need a peer sync message or on-chain
+// resolution, but a late channel_ready must not promote it into a new link.
+func (c *OpenChannel) IsOffchainDisabled() bool {
+	c.RLock()
+	defer c.RUnlock()
+
+	return c.chanStatus != ChanStatusDefault
+}
+
 func (c *OpenChannel) hasChanStatus(status ChannelStatus) bool {
 	// Special case ChanStatusDefualt since it isn't actually flag, but a
 	// particular combination (or lack-there-of) of flags.

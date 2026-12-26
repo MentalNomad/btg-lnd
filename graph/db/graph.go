@@ -504,9 +504,10 @@ func (c *ChannelGraph) DeleteChannelEdges(ctx context.Context,
 // Channels that were removed from the graph resulting from the
 // disconnected block are returned.
 func (c *ChannelGraph) DisconnectBlockAtHeight(ctx context.Context,
-	height uint32) ([]*models.ChannelEdgeInfo, error) {
+	height uint32, localNode ...route.Vertex) (
+	[]*models.ChannelEdgeInfo, error) {
 
-	edges, err := c.db.DisconnectBlockAtHeight(ctx, height)
+	edges, err := c.db.DisconnectBlockAtHeight(ctx, height, localNode...)
 	if err != nil {
 		return nil, err
 	}
@@ -523,6 +524,22 @@ func (c *ChannelGraph) DisconnectBlockAtHeight(ctx context.Context,
 	}
 
 	return edges, nil
+}
+
+// FetchPendingLocalEdges returns the durable graph data saved before local
+// edges were disconnected.
+func (c *ChannelGraph) FetchPendingLocalEdges(ctx context.Context) (
+	[]*PendingLocalEdge, error) {
+
+	return c.db.FetchPendingLocalEdges(ctx)
+}
+
+// DeletePendingLocalEdge removes a local edge's recovery journal record only
+// after its graph edge, filter, and policies have been restored.
+func (c *ChannelGraph) DeletePendingLocalEdge(ctx context.Context,
+	chanID uint64) error {
+
+	return c.db.DeletePendingLocalEdge(ctx, chanID)
 }
 
 // PruneGraph prunes newly closed channels from the channel graph in response

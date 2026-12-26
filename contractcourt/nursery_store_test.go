@@ -7,6 +7,8 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/input"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,6 +60,225 @@ func TestNurseryStoreInit(t *testing.T) {
 
 	assertNumChannels(t, ns, 0)
 	assertNumPreschools(t, ns, 0)
+}
+
+// TestNurseryStoreRevertPreschoolKinder checks the atomic reverse transition
+// needed when a preschool output's first confirmation is disconnected. It
+// covers both a normal maturity index and a late-registration index that
+// cannot be derived from the stored confirmation height.
+func TestNurseryStoreRevertPreschoolKinder(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		lastGraduated  uint32
+		oldClassHeight uint32
+		newClassHeight uint32
+	}{
+		{"normal", 0, 2269, 2270},
+		{"late registration", 2300, 2301, 2301},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cdb, err := channeldb.MakeTestDB(t)
+			require.NoError(t, err)
+			store, err := NewNurseryStore(&chainHash, cdb)
+			require.NoError(t, err)
+
+			kid := kidOutputs[0]
+			kid.witnessType = input.HtlcAcceptedSuccessSecondLevel
+			kid.isHtlc = true
+			kid.blocksToMaturity = 144
+			kid.SetConfHeight(0)
+			require.NoError(t, store.Incubate([]kidOutput{kid}, nil))
+
+			kid.SetConfHeight(2125)
+			require.NoError(t, store.PreschoolToKinder(
+				&kid, test.lastGraduated,
+			))
+			oldClass, _, err := store.FetchClass(test.oldClassHeight)
+			require.NoError(t, err)
+			require.Len(t, oldClass, 1)
+			require.Equal(t, uint32(2125), oldClass[0].ConfHeight())
+			nursery := NewUtxoNursery(&NurseryConfig{Store: store})
+			report, err := nursery.NurseryReport(kid.OriginChanPoint())
+			require.NoError(t, err)
+			require.Len(t, report.Htlcs, 1)
+			require.Equal(t, uint32(2), report.Htlcs[0].Stage)
+			require.Equal(t, uint32(2269), report.Htlcs[0].MaturityHeight)
+
+			outpoint := kid.OutPoint()
+			chanPoint := kid.OriginChanPoint()
+			require.NoError(t, store.RevertKinderToPreschool(
+				chanPoint, &outpoint,
+			))
+			// Duplicate reorg delivery must not recreate the old index.
+			require.NoError(t, store.RevertKinderToPreschool(
+				chanPoint, &outpoint,
+			))
+			oldClass, _, err = store.FetchClass(test.oldClassHeight)
+			require.NoError(t, err)
+			require.Empty(t, oldClass)
+
+			// A new store instance reads the same persisted database, as
+			// nursery startup will after a daemon restart.
+			reopened, err := NewNurseryStore(&chainHash, cdb)
+			require.NoError(t, err)
+			preschools, err := reopened.FetchPreschools()
+			require.NoError(t, err)
+			require.Len(t, preschools, 1)
+			require.Equal(t, uint32(0), preschools[0].ConfHeight())
+			nursery = NewUtxoNursery(&NurseryConfig{Store: reopened})
+			report, err = nursery.NurseryReport(kid.OriginChanPoint())
+			require.NoError(t, err)
+			require.Len(t, report.Htlcs, 1)
+			require.Equal(t, uint32(1), report.Htlcs[0].Stage)
+			require.Equal(t, uint32(0), report.Htlcs[0].MaturityHeight)
+
+			preschools[0].SetConfHeight(2126)
+			require.NoError(t, reopened.PreschoolToKinder(
+				&preschools[0], test.lastGraduated,
+			))
+			newClass, _, err := reopened.FetchClass(test.newClassHeight)
+			require.NoError(t, err)
+			require.Len(t, newClass, 1)
+			require.Equal(t, uint32(2126), newClass[0].ConfHeight())
+			report, err = nursery.NurseryReport(kid.OriginChanPoint())
+			require.NoError(t, err)
+			require.Len(t, report.Htlcs, 1)
+			require.Equal(t, uint32(2), report.Htlcs[0].Stage)
+			require.Equal(t, uint32(2270), report.Htlcs[0].MaturityHeight)
+		})
+	}
+}
+
+// TestNurseryStoreRejectsOldSweepResult checks that a late result from a
+// previous maturity class cannot graduate a reconfirmed output. Another kid
+// deliberately keeps the old height bucket present.
+func TestNurseryStoreRejectsOldSweepResult(t *testing.T) {
+	db, err := channeldb.MakeTestDB(t)
+	require.NoError(t, err)
+	store, err := NewNurseryStore(&chainHash, db)
+	require.NoError(t, err)
+
+	first := kidOutputs[0]
+	second := kidOutputs[1]
+	for _, kid := range []*kidOutput{&first, &second} {
+		kid.witnessType = input.HtlcAcceptedSuccessSecondLevel
+		kid.isHtlc = true
+		kid.blocksToMaturity = 144
+		kid.SetConfHeight(0)
+	}
+	require.NoError(t, store.Incubate(
+		[]kidOutput{first, second}, nil,
+	))
+	first.SetConfHeight(2125)
+	second.SetConfHeight(2125)
+	require.NoError(t, store.PreschoolToKinder(&first, 0))
+	require.NoError(t, store.PreschoolToKinder(&second, 0))
+	oldFirst := first
+
+	firstOutpoint := first.OutPoint()
+	require.NoError(t, store.RevertKinderToPreschool(
+		first.OriginChanPoint(), &firstOutpoint,
+	))
+	first.SetConfHeight(2126)
+	require.NoError(t, store.PreschoolToKinder(&first, 0))
+
+	require.ErrorIs(t, store.GraduateKinder(2269, &oldFirst),
+		ErrStaleNurserySweep)
+	oldClass, _, err := store.FetchClass(2269)
+	require.NoError(t, err)
+	require.Len(t, oldClass, 1)
+	require.Equal(t, second.OutPoint(), oldClass[0].OutPoint())
+	newClass, _, err := store.FetchClass(2270)
+	require.NoError(t, err)
+	require.Len(t, newClass, 1)
+	require.Equal(t, first.OutPoint(), newClass[0].OutPoint())
+	require.Equal(t, uint32(2126), newClass[0].ConfHeight())
+}
+
+// TestNurseryStoreRevertRejectsIndexMismatch ensures a reorg cannot silently
+// discard a kid whose persistent height index is missing or duplicated.
+func TestNurseryStoreRevertRejectsIndexMismatch(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		duplicate bool
+	}{
+		{"missing", false},
+		{"duplicate", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cdb, err := channeldb.MakeTestDB(t)
+			require.NoError(t, err)
+			store, err := NewNurseryStore(&chainHash, cdb)
+			require.NoError(t, err)
+			kid := kidOutputs[0]
+			kid.blocksToMaturity = 144
+			kid.SetConfHeight(0)
+			require.NoError(t, store.Incubate([]kidOutput{kid}, nil))
+			kid.SetConfHeight(2125)
+			require.NoError(t, store.PreschoolToKinder(&kid, 0))
+
+			outpoint := kid.OutPoint()
+			chanPoint := kid.OriginChanPoint()
+			key, err := prefixOutputKey(kndrPrefix, outpoint)
+			require.NoError(t, err)
+			err = kvdb.Update(cdb, func(tx kvdb.RwTx) error {
+				if !test.duplicate {
+					return store.removeOutputFromHeight(
+						tx, 2269, chanPoint, key,
+					)
+				}
+				bucket, err := store.createHeightChanBucket(
+					tx, 2270, chanPoint,
+				)
+				if err != nil {
+					return err
+				}
+				return bucket.Put(key, []byte{})
+			}, func() {})
+			require.NoError(t, err)
+
+			err = store.RevertKinderToPreschool(chanPoint, &outpoint)
+			require.ErrorContains(t, err, "maturity indexes")
+			preschools, err := store.FetchPreschools()
+			require.NoError(t, err)
+			require.Empty(t, preschools)
+			var stateKey []byte
+			require.NoError(t, store.ForChanOutputs(chanPoint,
+				func(k, _ []byte) error {
+					stateKey = append([]byte(nil), k...)
+					return nil
+				}, func() { stateKey = nil },
+			))
+			require.Equal(t, key, stateKey)
+		})
+	}
+}
+
+// TestNurseryStoreRevertRejectsCribOutput keeps a timeout output in
+// kindergarten because its signed timeout transaction was lost when the crib
+// entry was promoted. It needs a separate rollback path.
+func TestNurseryStoreRevertRejectsCribOutput(t *testing.T) {
+	cdb, err := channeldb.MakeTestDB(t)
+	require.NoError(t, err)
+	store, err := NewNurseryStore(&chainHash, cdb)
+	require.NoError(t, err)
+	baby := babyOutputs[0]
+	baby.kidOutput.witnessType = input.HtlcOfferedTimeoutSecondLevel
+	baby.SetConfHeight(0)
+	require.NoError(t, store.Incubate(nil, []babyOutput{baby}))
+	baby.SetConfHeight(2125)
+	require.NoError(t, store.CribToKinder(&baby))
+
+	outpoint := baby.OutPoint()
+	chanPoint := baby.OriginChanPoint()
+	err = store.RevertKinderToPreschool(chanPoint, &outpoint)
+	require.ErrorContains(t, err, "crib-derived")
+	preschools, err := store.FetchPreschools()
+	require.NoError(t, err)
+	require.Empty(t, preschools)
+	kids, _, err := store.FetchClass(2125 + baby.BlocksToMaturity())
+	require.NoError(t, err)
+	require.Len(t, kids, 1)
 }
 
 // TestNurseryStoreIncubate tests the primary state transitions taken by outputs

@@ -315,6 +315,15 @@ type Config struct {
 	// ChainIO is used to retrieve the best block.
 	ChainIO lnwallet.BlockChainIO
 
+	// CheckBTGFunding rejects a channel whose persisted funding location is
+	// no longer canonical before link admission or another HTLC add. A nil
+	// callback is permitted only for non-BTG test configurations.
+	CheckBTGFunding func(*channeldb.OpenChannel) error
+
+	// BeginBTGFundingAdd holds the notifier admission permit across an HTLC
+	// funding check and the link's channel-state add mutation.
+	BeginBTGFundingAdd func(*channeldb.OpenChannel) (func(), error)
+
 	// FeeEstimator is used to compute our target ideal fee-per-kw when
 	// initializing the coop close process.
 	FeeEstimator chainfee.Estimator
@@ -718,6 +727,12 @@ type Brontide struct {
 	// the manager to be ready.
 	linkFailures *fn.ConcurrentQueue[linkFailureReport]
 
+	// btgChannelSuspensions is handled by channelManager. It creates a
+	// barrier against new link activation before an external reorg worker
+	// removes the existing link from the switch.
+	btgChannelSuspensions chan btgChannelSuspension
+	btgSuspendedChannels  map[lnwire.ChannelID]struct{}
+
 	// chanCloseMsgs is a channel that any message related to channel
 	// closures are sent over. This includes lnwire.Shutdown message as
 	// well as lnwire.ClosingSigned messages.
@@ -817,18 +832,20 @@ func NewBrontide(cfg Config) *Brontide {
 		activeChanCloses: &lnutils.SyncMap[
 			lnwire.ChannelID, chanCloserFsm,
 		]{},
-		localCloseChanReqs: make(chan *htlcswitch.ChanClose),
-		activeCloseReqs:    newCloseReqRegistry(),
-		linkFailures:       fn.NewConcurrentQueue[linkFailureReport](1),
-		chanCloseMsgs:      make(chan *closeMsg),
-		chanCloseFlushed:   make(chan lnwire.ChannelID),
-		resentChanSyncMsg:  make(map[lnwire.ChannelID]struct{}),
-		chanSyncSent:       chanSyncSent,
-		startReady:         make(chan struct{}),
-		log:                peerLog.WithPrefix(logPrefix),
-		msgRouter:          msgRouter,
-		globalMsgRouter:    globalMsgRouter,
-		cg:                 fn.NewContextGuard(),
+		localCloseChanReqs:    make(chan *htlcswitch.ChanClose),
+		activeCloseReqs:       newCloseReqRegistry(),
+		linkFailures:          fn.NewConcurrentQueue[linkFailureReport](1),
+		btgChannelSuspensions: make(chan btgChannelSuspension),
+		btgSuspendedChannels:  make(map[lnwire.ChannelID]struct{}),
+		chanCloseMsgs:         make(chan *closeMsg),
+		chanCloseFlushed:      make(chan lnwire.ChannelID),
+		resentChanSyncMsg:     make(map[lnwire.ChannelID]struct{}),
+		chanSyncSent:          chanSyncSent,
+		startReady:            make(chan struct{}),
+		log:                   peerLog.WithPrefix(logPrefix),
+		msgRouter:             msgRouter,
+		globalMsgRouter:       globalMsgRouter,
+		cg:                    fn.NewContextGuard(),
 	}
 
 	if cfg.Conn != nil && cfg.Conn.RemoteAddr() != nil {
@@ -1321,7 +1338,10 @@ func (p *Brontide) loadActiveChannels(chans []*channeldb.OpenChannel) (
 		)
 
 		lnChan, err := lnwallet.NewLightningChannel(
-			p.cfg.Signer, dbChan, p.cfg.SigPool, chanOpts...,
+			p.cfg.Signer, dbChan, p.cfg.SigPool,
+			append(chanOpts, lnwallet.WithSigningContext(
+				input.NewSigningContext(&p.cfg.Wallet.Cfg.NetParams),
+			))...,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("unable to create channel "+
@@ -1467,6 +1487,17 @@ func (p *Brontide) loadActiveChannels(chans []*channeldb.OpenChannel) (
 			msgs = append(msgs, chanSync)
 
 			continue
+		}
+		// Restored channels must reach reestablish for data-loss recovery.
+		// They cannot accept ordinary HTLC mutations; only an ordinary
+		// active channel needs this pre-link funding admission check.
+		if dbChan.HasChanStatus(channeldb.ChanStatusDefault) &&
+			p.cfg.CheckBTGFunding != nil {
+
+			if err := p.cfg.CheckBTGFunding(lnChan.State()); err != nil {
+				return nil, fmt.Errorf("cannot reload BTG channel "+
+					"link %v: %w", chanPoint, err)
+			}
 		}
 
 		shutdownInfo, err := lnChan.State().ShutdownInfo()
@@ -1631,7 +1662,13 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 
 	//nolint:ll
 	linkCfg := htlcswitch.ChannelLinkConfig{
-		Peer:                   p,
+		Peer: p,
+		CheckBTGFunding: func() error {
+			if p.cfg.CheckBTGFunding == nil {
+				return nil
+			}
+			return p.cfg.CheckBTGFunding(lnChan.State())
+		},
 		DecodeHopIterators:     p.cfg.SphinxPayment.DecodeHopIterators,
 		ExtractErrorEncrypter:  p.cfg.SphinxPayment.ExtractErrorEncrypter,
 		FetchLastChannelUpdate: p.cfg.FetchLastChanUpdate,
@@ -1678,6 +1715,11 @@ func (p *Brontide) addLink(chanPoint *wire.OutPoint,
 		AuxTrafficShaper:     p.cfg.AuxTrafficShaper,
 		AuxChannelNegotiator: p.cfg.AuxChannelNegotiator,
 		QuiescenceTimeout:    p.cfg.QuiescenceTimeout,
+	}
+	if p.cfg.BeginBTGFundingAdd != nil {
+		linkCfg.BeginBTGFundingAdd = func() (func(), error) {
+			return p.cfg.BeginBTGFundingAdd(lnChan.State())
+		}
 	}
 
 	// Before adding our new link, purge the switch of any pending or live
@@ -3737,6 +3779,14 @@ out:
 		case failure := <-p.linkFailures.ChanOut():
 			p.handleLinkFailure(failure)
 
+		case req := <-p.btgChannelSuspensions:
+			if req.suspend {
+				p.btgSuspendedChannels[req.chanID] = struct{}{}
+			} else {
+				delete(p.btgSuspendedChannels, req.chanID)
+			}
+			close(req.done)
+
 		// We've received a new cooperative channel closure related
 		// message from the remote peer, we'll use this message to
 		// advance the chan closer state machine.
@@ -5194,6 +5244,36 @@ type linkFailureReport struct {
 	linkErr     htlcswitch.LinkFailureError
 }
 
+type btgChannelSuspension struct {
+	chanID  lnwire.ChannelID
+	suspend bool
+	done    chan struct{}
+}
+
+// SetBTGChannelSuspended serializes a reorg suspension with the peer's link
+// activation actor. Wait for acknowledgment before removing the switch link
+// so a concurrent activation cannot replace it during suspension.
+func (p *Brontide) SetBTGChannelSuspended(chanPoint wire.OutPoint,
+	suspend bool) bool {
+
+	req := btgChannelSuspension{
+		chanID:  lnwire.NewChanIDFromOutPoint(chanPoint),
+		suspend: suspend,
+		done:    make(chan struct{}),
+	}
+	select {
+	case p.btgChannelSuspensions <- req:
+	case <-p.cg.Done():
+		return false
+	}
+	select {
+	case <-req.done:
+		return true
+	case <-p.cg.Done():
+		return false
+	}
+}
+
 // handleLinkFailure processes a link failure report when a link in the switch
 // fails. It facilitates the removal of all channel state within the peer,
 // force closing the channel depending on severity, and sending the error
@@ -6280,6 +6360,17 @@ func (p *Brontide) updateNextRevocation(c *channeldb.OpenChannel) error {
 // takes a `channeldb.OpenChannel`, creates a `lnwallet.LightningChannel` from
 // it and assembles it with a channel link.
 func (p *Brontide) addActiveChannel(c *lnpeer.NewChannel) error {
+	if c.OpenChannel.IsOffchainDisabled() {
+		return fmt.Errorf("cannot activate non-active channel %v",
+			c.FundingOutpoint)
+	}
+	if p.cfg.CheckBTGFunding != nil {
+		if err := p.cfg.CheckBTGFunding(c.OpenChannel); err != nil {
+			return fmt.Errorf("cannot activate BTG channel %v: %w",
+				c.FundingOutpoint, err)
+		}
+	}
+
 	chanPoint := c.FundingOutpoint
 	chanID := lnwire.NewChanIDFromOutPoint(chanPoint)
 
@@ -6322,7 +6413,10 @@ func (p *Brontide) addActiveChannel(c *lnpeer.NewChannel) error {
 	// channels, so we can look it up later easily according to its channel
 	// ID.
 	lnChan, err := lnwallet.NewLightningChannel(
-		p.cfg.Signer, c.OpenChannel, p.cfg.SigPool, chanOpts...,
+		p.cfg.Signer, c.OpenChannel, p.cfg.SigPool,
+		append(chanOpts, lnwallet.WithSigningContext(
+			input.NewSigningContext(&p.cfg.Wallet.Cfg.NetParams),
+		))...,
 	)
 	if err != nil {
 		return fmt.Errorf("unable to create LightningChannel: %w", err)
@@ -6391,6 +6485,11 @@ func (p *Brontide) handleNewActiveChannel(req *newChannelMsg) {
 	newChan := req.channel
 	chanPoint := newChan.FundingOutpoint
 	chanID := lnwire.NewChanIDFromOutPoint(chanPoint)
+	if _, suspended := p.btgSuspendedChannels[chanID]; suspended {
+		req.err <- fmt.Errorf("BTG funding location for %v is suspended",
+			chanPoint)
+		return
+	}
 
 	// Only update RemoteNextRevocation if the channel is in the
 	// activeChannels map and if we added the link to the switch. Only

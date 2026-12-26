@@ -70,6 +70,375 @@ func createMockInput(t *testing.T, s *UtxoSweeper,
 	return inp
 }
 
+// TestWithdrawAdmissionIfUnsubmitted proves that only the exact nursery admission
+// still in Init can be withdrawn. Every later or unknown state stays intact.
+func TestWithdrawAdmissionIfUnsubmitted(t *testing.T) {
+	admission := chainhash.Hash{1}
+	otherAdmission := chainhash.Hash{2}
+	for _, tc := range []struct {
+		name        string
+		state       SweepState
+		hasToken    bool
+		request     chainhash.Hash
+		attempts    int
+		removeInput bool
+		duplicate   bool
+		priorSpend  bool
+		wantSuccess bool
+	}{
+		{"unsubmitted", Init, true, admission, 0, false, false, false, true},
+		{"wrong token", Init, true, otherAdmission, 0, false, false, false, false},
+		{"no token", Init, false, admission, 0, false, false, false, false},
+		{"publish attempt", Init, true, admission, 1, false, false, false, false},
+		{"batch pending", PendingPublish, true, admission, 0, false, false, false, false},
+		{"published", Published, true, admission, 1, false, false, false, false},
+		{"publish failed", PublishFailed, true, admission, 1, false, false, false, false},
+		{"missing input", Init, true, admission, 0, true, false, false, false},
+		{"duplicate offer", Init, true, admission, 0, false, true, false, false},
+		{"prior mempool spend", Init, true, admission, 0, false, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(&UtxoSweeperConfig{})
+			inp := createMockInput(t, s, tc.state)
+			op := inp.OutPoint()
+			pi := s.inputs[op]
+			pi.publishAttempts = tc.attempts
+			if tc.hasToken {
+				pi.params.AdmissionToken = fn.Some(admission)
+				pi.admissionToken = fn.Some(admission)
+			}
+			if tc.priorSpend {
+				pi.rbf = fn.Some(RBFInfo{Txid: chainhash.Hash{9}})
+			}
+			result := make(chan Result, 1)
+			pi.listeners = []chan Result{result}
+			cancelCount := 0
+			pi.ntfnRegCancel = func() { cancelCount++ }
+			if tc.removeInput {
+				delete(s.inputs, op)
+			}
+			if tc.duplicate {
+				s.handleExistingInput(&sweepInputMessage{
+					input:      inp,
+					params:     Params{AdmissionToken: fn.Some(otherAdmission)},
+					resultChan: make(chan Result, 1),
+				}, pi)
+			}
+
+			err := s.handleWithdrawReq(&withdrawReq{
+				input: op, token: tc.request,
+			})
+			if tc.wantSuccess {
+				require.NoError(t, err)
+				require.NotContains(t, s.inputs, op)
+				require.Equal(t, 1, cancelCount)
+				require.ErrorIs(t, (<-result).Err,
+					ErrSweepWithdrawn)
+			} else {
+				require.ErrorIs(t, err,
+					ErrSweepWithdrawalUncertain)
+				require.Zero(t, cancelCount)
+				require.Empty(t, result)
+				if !tc.removeInput {
+					require.Same(t, pi, s.inputs[op])
+				}
+			}
+		})
+	}
+}
+
+// TestTaggedSweepInputCollectorAcknowledgement requires the tagged caller to
+// wait for spend-listener registration and refuses a duplicate collector
+// admission without disturbing the first owner's withdrawal state.
+func TestTaggedSweepInputCollectorAcknowledgement(t *testing.T) {
+	var op wire.OutPoint
+	op.Hash = chainhash.Hash{7}
+	token, generation := chainhash.Hash{1}, chainhash.Hash{2}
+	inp := &input.MockInput{}
+	defer inp.AssertExpectations(t)
+	inp.On("OutPoint").Return(op).Maybe()
+	inp.On("SignDesc").Return(&input.SignDescriptor{
+		Output: &wire.TxOut{Value: 1000, PkScript: []byte{0x51}},
+	}).Maybe()
+	inp.On("RequiredLockTime").Return(uint32(0), false).Maybe()
+	inp.On("WitnessType").Return(input.CommitmentTimeLock).Maybe()
+	inp.On("BlocksToMaturity").Return(uint32(0)).Maybe()
+	inp.On("HeightHint").Return(uint32(100)).Maybe()
+	inp.On("UnconfParent").Return(nil).Maybe()
+
+	notifier := &chainntnfs.MockChainNotifier{}
+	defer notifier.AssertExpectations(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	admitted := make(chan NurseryAdmission, 1)
+	notifier.On("RegisterSpendNtfn", mock.Anything,
+		mock.Anything, mock.Anything).Return(&chainntnfs.SpendEvent{
+		Spend:  make(chan *chainntnfs.SpendDetail, 1),
+		Cancel: func() {},
+	}, nil).Run(func(mock.Arguments) {
+		close(entered)
+		<-release
+	}).Once()
+	s := New(&UtxoSweeperConfig{
+		Notifier: notifier, NoDeadlineConfTarget: 6,
+		OnNurseryAdmission: func(a NurseryAdmission) error {
+			admitted <- a
+			return nil
+		},
+	})
+	s.wg.Add(1)
+	go s.collector()
+	defer func() {
+		close(s.quit)
+		s.wg.Wait()
+	}()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	params := Params{
+		NurseryGeneration: fn.Some(generation),
+		AdmissionToken:    fn.Some(token),
+	}
+	type response struct {
+		result chan Result
+		err    error
+	}
+	returned := make(chan response, 1)
+	go func() {
+		result, err := s.SweepInput(inp, params)
+		returned <- response{result, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector did not start spend registration")
+	}
+	select {
+	case <-returned:
+		t.Fatal("tagged SweepInput returned before collector acceptance")
+	default:
+	}
+	close(release)
+	select {
+	case accepted := <-returned:
+		require.NoError(t, accepted.err)
+		require.NotNil(t, accepted.result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector acknowledgement did not return")
+	}
+	require.Equal(t, NurseryAdmission{
+		OutPoint: op, Generation: generation, Token: token,
+	}, <-admitted)
+	result, err := s.SweepInput(inp, params)
+	require.ErrorIs(t, err, ErrSweepAdmissionUncertain)
+	require.Nil(t, result)
+	legacyResult, err := s.SweepInput(inp, Params{})
+	require.NoError(t, err)
+	select {
+	case result := <-legacyResult:
+		require.ErrorIs(t, result.Err, ErrSweepAdmissionUncertain)
+	case <-time.After(5 * time.Second):
+		t.Fatal("untagged duplicate did not receive rejection")
+	}
+	require.NoError(t, s.WithdrawAdmissionIfUnsubmitted(op, token))
+
+	params.AdmissionToken = fn.None[chainhash.Hash]()
+	result, err = s.SweepInput(inp, params)
+	require.ErrorIs(t, err, ErrSweepAdmissionUncertain)
+	require.Nil(t, result)
+}
+
+// TestTaggedSweepInputCollectorFatalExit refuses a second tagged request
+// after a fatal spend-listener registration stops the collector.
+func TestTaggedSweepInputCollectorFatalExit(t *testing.T) {
+	op := wire.OutPoint{Hash: chainhash.Hash{8}}
+	inp := &input.MockInput{}
+	defer inp.AssertExpectations(t)
+	inp.On("OutPoint").Return(op).Maybe()
+	inp.On("SignDesc").Return(&input.SignDescriptor{
+		Output: &wire.TxOut{Value: 1000, PkScript: []byte{0x51}},
+	}).Maybe()
+	inp.On("RequiredLockTime").Return(uint32(0), false).Maybe()
+	inp.On("WitnessType").Return(input.CommitmentTimeLock).Maybe()
+	inp.On("BlocksToMaturity").Return(uint32(0)).Maybe()
+	inp.On("HeightHint").Return(uint32(100)).Maybe()
+	inp.On("UnconfParent").Return(nil).Maybe()
+	notifier := &chainntnfs.MockChainNotifier{}
+	defer notifier.AssertExpectations(t)
+	notifier.On("RegisterSpendNtfn", mock.Anything,
+		mock.Anything, mock.Anything).Return(nil, errDummy).Once()
+	s := New(&UtxoSweeperConfig{
+		Notifier: notifier, NoDeadlineConfTarget: 6,
+		OnNurseryAdmission: func(NurseryAdmission) error {
+			return nil
+		},
+	})
+	s.wg.Add(1)
+	go s.collector()
+	defer func() {
+		close(s.quit)
+		s.wg.Wait()
+	}()
+	params := Params{
+		NurseryGeneration: fn.Some(chainhash.Hash{2}),
+		AdmissionToken:    fn.Some(chainhash.Hash{1}),
+	}
+	_, err := s.SweepInput(inp, params)
+	require.ErrorIs(t, err, errDummy)
+	select {
+	case <-s.collectorDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector did not exit after registration error")
+	}
+	_, err = s.SweepInput(inp, params)
+	require.ErrorIs(t, err, ErrSweepAdmissionUncertain)
+	err = s.WithdrawAdmissionIfUnsubmitted(op, chainhash.Hash{1})
+	require.ErrorIs(t, err, ErrSweepWithdrawalUncertain)
+}
+
+// TestTaggedSweepInputAdmissionCallbackFailure checks that a rejected store
+// identity cannot leave an accepted collector entry or a live spend listener.
+func TestTaggedSweepInputAdmissionCallbackFailure(t *testing.T) {
+	op := wire.OutPoint{Hash: chainhash.Hash{9}}
+	inp := &input.MockInput{}
+	defer inp.AssertExpectations(t)
+	inp.On("OutPoint").Return(op).Maybe()
+	inp.On("SignDesc").Return(&input.SignDescriptor{
+		Output: &wire.TxOut{Value: 1000, PkScript: []byte{0x51}},
+	}).Maybe()
+	inp.On("RequiredLockTime").Return(uint32(0), false).Maybe()
+	inp.On("WitnessType").Return(input.CommitmentTimeLock).Maybe()
+	inp.On("BlocksToMaturity").Return(uint32(0)).Maybe()
+	inp.On("HeightHint").Return(uint32(100)).Maybe()
+	inp.On("UnconfParent").Return(nil).Maybe()
+	cancelled := false
+	notifier := &chainntnfs.MockChainNotifier{}
+	defer notifier.AssertExpectations(t)
+	notifier.On("RegisterSpendNtfn", mock.Anything,
+		mock.Anything, mock.Anything).Return(&chainntnfs.SpendEvent{
+		Spend:  make(chan *chainntnfs.SpendDetail, 1),
+		Cancel: func() { cancelled = true },
+	}, nil).Once()
+	received := make(chan NurseryAdmission, 1)
+	s := New(&UtxoSweeperConfig{
+		Notifier: notifier, NoDeadlineConfTarget: 6,
+		OnNurseryAdmission: func(a NurseryAdmission) error {
+			received <- a
+			return errDummy
+		},
+	})
+	s.wg.Add(1)
+	go s.collector()
+	defer func() {
+		close(s.quit)
+		s.wg.Wait()
+	}()
+	result, err := s.SweepInput(inp, Params{
+		NurseryGeneration: fn.Some(chainhash.Hash{2}),
+		AdmissionToken:    fn.Some(chainhash.Hash{1}),
+	})
+	require.ErrorIs(t, err, ErrSweepAdmissionUncertain)
+	require.Nil(t, result)
+	require.True(t, cancelled)
+	require.Equal(t, NurseryAdmission{
+		OutPoint: op, Generation: chainhash.Hash{2},
+		Token: chainhash.Hash{1},
+	}, <-received)
+	select {
+	case <-s.collectorDone:
+		t.Fatal("collector stopped after a rejected admission")
+	default:
+	}
+	require.ErrorIs(t, s.WithdrawAdmissionIfUnsubmitted(
+		op, chainhash.Hash{1},
+	), ErrSweepWithdrawalUncertain)
+
+	withoutCallback := New(&UtxoSweeperConfig{})
+	withoutCallback.wg.Add(1)
+	go withoutCallback.collector()
+	defer func() {
+		close(withoutCallback.quit)
+		withoutCallback.wg.Wait()
+	}()
+	result, err = withoutCallback.SweepInput(inp, Params{
+		NurseryGeneration: fn.Some(chainhash.Hash{2}),
+		AdmissionToken:    fn.Some(chainhash.Hash{1}),
+	})
+	require.ErrorIs(t, err, ErrSweepAdmissionUncertain)
+	require.Nil(t, result)
+}
+
+// TestWithdrawAdmissionCollectorOrdering exercises the public ack on both sides of
+// the collector's publish handoff. The second case deliberately leaves the
+// publisher result pending, so a batch that was submitted stays uncertain.
+func TestWithdrawAdmissionCollectorOrdering(t *testing.T) {
+	for _, submitted := range []bool{false, true} {
+		name := "withdraw first"
+		if submitted {
+			name = "batch first"
+		}
+		t.Run(name, func(t *testing.T) {
+			admission := chainhash.Hash{4}
+			publisher := &MockBumper{}
+			defer publisher.AssertExpectations(t)
+			s := New(&UtxoSweeperConfig{
+				Publisher: publisher,
+				GenSweepScript: func() fn.Result[lnwallet.AddrWithKey] {
+					return fn.Ok(lnwallet.AddrWithKey{
+						DeliveryAddress: testPubKey.SerializeCompressed(),
+					})
+				},
+			})
+			inp := createMockInput(t, s, Init)
+			inp.On("RequiredLockTime").Return(uint32(0), false).Maybe()
+			inp.On("BlocksToMaturity").Return(uint32(10)).Maybe()
+			inp.On("HeightHint").Return(uint32(100)).Maybe()
+			op := inp.OutPoint()
+			pi := s.inputs[op]
+			pi.params.AdmissionToken = fn.Some(admission)
+			pi.admissionToken = fn.Some(admission)
+			result := make(chan Result, 1)
+			pi.listeners = []chan Result{result}
+
+			if submitted {
+				set := &MockInputSet{}
+				defer set.AssertExpectations(t)
+				set.On("Inputs").Return([]input.Input{inp}).Twice()
+				set.On("Budget").Return(btcutil.Amount(1)).Once()
+				set.On("DeadlineHeight").Return(int32(200)).Once()
+				set.On("StartingFeeRate").Return(
+					fn.None[chainfee.SatPerKWeight](),
+				).Once()
+				set.On("Immediate").Return(false).Once()
+				publisher.On("Broadcast", mock.Anything).Return(
+					make(chan *BumpResult),
+				).Once()
+				require.NoError(t, s.sweep(set))
+			}
+
+			s.wg.Add(1)
+			go s.collector()
+			err := s.WithdrawAdmissionIfUnsubmitted(op, admission)
+			close(s.quit)
+			s.wg.Wait()
+			if submitted {
+				require.ErrorIs(t, err,
+					ErrSweepWithdrawalUncertain)
+				require.Contains(t, s.inputs, op)
+				require.Empty(t, result)
+			} else {
+				require.NoError(t, err)
+				require.NotContains(t, s.inputs, op)
+				require.ErrorIs(t, (<-result).Err,
+					ErrSweepWithdrawn)
+			}
+		})
+	}
+}
+
 // TestMarkInputsPendingPublish checks that given a list of inputs with
 // different states, only the non-terminal state will be marked as `Published`.
 func TestMarkInputsPendingPublish(t *testing.T) {

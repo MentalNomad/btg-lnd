@@ -425,14 +425,354 @@ func createTestPublisher(t *testing.T) (*TxPublisher, *mockers) {
 
 	// Create a publisher using the mocks.
 	tp := NewTxPublisher(TxPublisherConfig{
-		Estimator:  m.estimator,
-		Signer:     m.signer,
-		Wallet:     m.wallet,
+		Estimator: m.estimator,
+		Signer:    m.signer,
+		Wallet:    m.wallet,
+		BeforePublish: func(*wire.MsgTx, []NurseryAdmission) error {
+			return nil
+		},
 		Notifier:   m.notifier,
 		AuxSweeper: fn.Some[AuxSweeper](&MockAuxSweeper{}),
 	})
 
 	return tp, m
+}
+
+type mutatingNotifyAux struct {
+	MockAuxSweeper
+	called int
+}
+
+func (a *mutatingNotifyAux) NotifyBroadcast(req *BumpRequest,
+	tx *wire.MsgTx, _ btcutil.Amount, _ map[wire.OutPoint]int) error {
+
+	a.called++
+	tx.LockTime = 99
+	if len(req.NurseryAdmissions) != 0 {
+		req.NurseryAdmissions[0].Generation = chainhash.Hash{9}
+		req.NurseryAdmissions = nil
+		req.Inputs = nil
+	}
+	return nil
+}
+
+// TestPublishIntentBarrier verifies a failed or absent journal blocks both
+// auxiliary notification and wallet publication. The auxiliary receives a
+// copy and cannot mutate the transaction passed to the wallet.
+func TestPublishIntentBarrier(t *testing.T) {
+	wallet := &MockWallet{}
+	aux := &mutatingNotifyAux{}
+	tp := NewTxPublisher(TxPublisherConfig{
+		Wallet:     wallet,
+		AuxSweeper: fn.Some[AuxSweeper](aux),
+	})
+	tx := wire.NewMsgTx(2)
+	tx.LockTime = 7
+	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Index: 1}})
+	tx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: []byte{0x51}})
+	record := &monitorRecord{
+		tx: tx, req: &BumpRequest{},
+		feeFunction: &LinearFeeFunction{},
+	}
+
+	_, err := tp.broadcast(record)
+	require.Error(t, err)
+	tp.cfg.BeforePublish = func(*wire.MsgTx, []NurseryAdmission) error {
+		return errDummy
+	}
+	_, err = tp.broadcast(record)
+	require.ErrorIs(t, err, errDummy)
+	require.Zero(t, aux.called)
+	wallet.AssertNotCalled(t, "PublishTransaction", mock.Anything,
+		mock.Anything)
+
+	journaled := false
+	tp.cfg.BeforePublish = func(copy *wire.MsgTx,
+		_ []NurseryAdmission) error {
+		require.Equal(t, tx, copy)
+		journaled = true
+		copy.LockTime = 88
+		return nil
+	}
+	wallet.On("PublishTransaction", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			require.True(t, journaled)
+			require.Equal(t, uint32(7),
+				args.Get(0).(*wire.MsgTx).LockTime)
+		}).Return(nil).Once()
+	result, err := tp.broadcast(record)
+	require.NoError(t, err)
+	require.Equal(t, TxPublished, result.Event)
+	require.Equal(t, uint32(7), result.Tx.LockTime)
+	require.Equal(t, 1, aux.called)
+	wallet.AssertExpectations(t)
+}
+
+// TestTaggedPublishPermit covers both the first send and an RBF replacement.
+// The wallet must run inside the same callback that received the exact
+// transaction and nursery admission identity for each attempt.
+func TestTaggedPublishPermit(t *testing.T) {
+	wallet := &MockWallet{}
+	admission := NurseryAdmission{
+		OutPoint:   wire.OutPoint{Index: 1},
+		Generation: chainhash.Hash{1}, Token: chainhash.Hash{2},
+	}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: admission.OutPoint,
+		Witness: wire.TxWitness{[]byte{1}}})
+	tx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: []byte{0x51}})
+	held := false
+	journaled := 0
+	tp := NewTxPublisher(TxPublisherConfig{
+		Wallet: wallet,
+		BeforePublish: func(*wire.MsgTx, []NurseryAdmission) error {
+			t.Fatal("tagged attempt used the legacy journal hook")
+			return nil
+		},
+		WithPublishPermit: func(copy *wire.MsgTx,
+			admissions []NurseryAdmission,
+			attempt func(*wire.MsgTx) error) error {
+
+			require.Equal(t, []NurseryAdmission{admission}, admissions)
+			journaled++
+			held = true
+			err := attempt(copy.Copy())
+			held = false
+			return err
+		},
+	})
+	record := &monitorRecord{
+		tx: tx,
+		req: &BumpRequest{NurseryAdmissions: []NurseryAdmission{
+			admission,
+		}},
+		feeFunction: &LinearFeeFunction{},
+	}
+	wallet.On("PublishTransaction", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			require.True(t, held)
+			require.True(t, sameSerializedTx(
+				record.tx, args.Get(0).(*wire.MsgTx),
+			))
+		}).Return(nil).Twice()
+	result, err := tp.broadcast(record)
+	require.NoError(t, err)
+	require.Equal(t, TxPublished, result.Event)
+	replacement := record.tx.Copy()
+	replacement.LockTime = 1
+	record.tx = replacement
+	result, err = tp.broadcast(record)
+	require.NoError(t, err)
+	require.Equal(t, TxPublished, result.Event)
+	require.Equal(t, 2, journaled)
+	wallet.AssertExpectations(t)
+}
+
+func TestTaggedPublishPermitRejectsAuxBeforeJournal(t *testing.T) {
+	wallet := &MockWallet{}
+	aux := &mutatingNotifyAux{}
+	admission := NurseryAdmission{
+		OutPoint:   wire.OutPoint{Index: 1},
+		Generation: chainhash.Hash{1}, Token: chainhash.Hash{2},
+	}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: admission.OutPoint})
+	tx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: []byte{0x51}})
+	journaled := 0
+	tp := NewTxPublisher(TxPublisherConfig{
+		Wallet:     wallet,
+		AuxSweeper: fn.Some[AuxSweeper](aux),
+		BeforePublish: func(*wire.MsgTx, []NurseryAdmission) error {
+			t.Fatal("tagged attempt used legacy journal hook")
+			return nil
+		},
+		WithPublishPermit: func(*wire.MsgTx, []NurseryAdmission,
+			func(*wire.MsgTx) error) error {
+
+			journaled++
+			return nil
+		},
+	})
+	record := &monitorRecord{
+		tx: tx,
+		req: &BumpRequest{NurseryAdmissions: []NurseryAdmission{
+			admission,
+		}},
+		feeFunction: &LinearFeeFunction{},
+	}
+	for _, lockTime := range []uint32{0, 1} {
+		record.tx = tx.Copy()
+		record.tx.LockTime = lockTime
+		result, err := tp.broadcast(record)
+		require.Nil(t, result)
+		require.ErrorIs(t, err, ErrNurseryAdmissionUnvalidated)
+	}
+	require.Zero(t, journaled)
+	require.Zero(t, aux.called)
+	wallet.AssertNotCalled(t, "PublishTransaction", mock.Anything,
+		mock.Anything)
+}
+
+// TestTaggedPublishPermitRefusesMissingOrChangedAttempt prevents a hook from
+// returning success without sending, or supplying bytes different from the
+// journaled transaction. The witness case keeps the same txid.
+func TestTaggedPublishPermitRefusesMissingOrChangedAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hook func(*wire.MsgTx, func(*wire.MsgTx) error) error
+	}{
+		{
+			name: "missing callback",
+			hook: func(_ *wire.MsgTx,
+				_ func(*wire.MsgTx) error) error {
+
+				return nil
+			},
+		},
+		{
+			name: "changed witness",
+			hook: func(tx *wire.MsgTx,
+				attempt func(*wire.MsgTx) error) error {
+
+				changed := tx.Copy()
+				changed.TxIn[0].Witness = wire.TxWitness{[]byte{9}}
+				if tx.TxHash() != changed.TxHash() {
+					return fmt.Errorf("witness altered txid")
+				}
+				return attempt(changed)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wallet := &MockWallet{}
+			tx := wire.NewMsgTx(2)
+			tx.AddTxIn(&wire.TxIn{Witness: wire.TxWitness{
+				[]byte{1},
+			}})
+			tx.AddTxOut(&wire.TxOut{Value: 1000,
+				PkScript: []byte{0x51}})
+			tp := NewTxPublisher(TxPublisherConfig{
+				Wallet: wallet,
+				BeforePublish: func(*wire.MsgTx,
+					[]NurseryAdmission) error {
+
+					t.Fatal("tagged attempt used legacy hook")
+					return nil
+				},
+				WithPublishPermit: func(tx *wire.MsgTx,
+					_ []NurseryAdmission,
+					attempt func(*wire.MsgTx) error) error {
+
+					return tc.hook(tx, attempt)
+				},
+			})
+			record := &monitorRecord{
+				tx: tx,
+				req: &BumpRequest{NurseryAdmissions: []NurseryAdmission{
+					{OutPoint: wire.OutPoint{Index: 1}},
+				}},
+				feeFunction: &LinearFeeFunction{},
+			}
+			result, err := tp.broadcast(record)
+			require.Nil(t, result)
+			require.ErrorIs(t, err, ErrNurseryAdmissionUnvalidated)
+			wallet.AssertNotCalled(t, "PublishTransaction",
+				mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// TestTaggedPublishPermitAttemptsOnce checks that a second callback cannot
+// send twice, and its error cannot relabel the first completed wallet call as
+// a prepublication failure.
+func TestTaggedPublishPermitAttemptsOnce(t *testing.T) {
+	wallet := &MockWallet{}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Index: 1}})
+	tx.AddTxOut(&wire.TxOut{Value: 1000, PkScript: []byte{0x51}})
+	tp := NewTxPublisher(TxPublisherConfig{
+		Wallet: wallet,
+		BeforePublish: func(*wire.MsgTx, []NurseryAdmission) error {
+			t.Fatal("tagged attempt used legacy hook")
+			return nil
+		},
+		WithPublishPermit: func(copy *wire.MsgTx,
+			_ []NurseryAdmission,
+			attempt func(*wire.MsgTx) error) error {
+
+			require.NoError(t, attempt(copy.Copy()))
+			return attempt(copy.Copy())
+		},
+	})
+	record := &monitorRecord{
+		tx: tx,
+		req: &BumpRequest{NurseryAdmissions: []NurseryAdmission{
+			{OutPoint: wire.OutPoint{Index: 1}},
+		}},
+		feeFunction: &LinearFeeFunction{},
+	}
+	wallet.On("PublishTransaction", mock.Anything,
+		mock.Anything).Return(nil).Once()
+	result, err := tp.broadcast(record)
+	require.NoError(t, err)
+	require.Equal(t, TxPublished, result.Event)
+	wallet.AssertExpectations(t)
+}
+
+// TestNurseryAdmissionAcrossPublishAttempts checks that a caller cannot
+// rewrite the offer identity after it enters the publisher, and that the
+// prepublication hook receives it again for a replacement attempt.
+func TestNurseryAdmissionAcrossPublishAttempts(t *testing.T) {
+	wallet := &MockWallet{}
+	aux := &mutatingNotifyAux{}
+	inp := createTestInput(1000, input.WitnessKeyHash)
+	admission := NurseryAdmission{
+		OutPoint:   inp.OutPoint(),
+		Generation: chainhash.Hash{1},
+		Token:      chainhash.Hash{2},
+	}
+	calls := 0
+	tp := NewTxPublisher(TxPublisherConfig{
+		Wallet:     wallet,
+		AuxSweeper: fn.Some[AuxSweeper](aux),
+		BeforePublish: func(_ *wire.MsgTx,
+			admissions []NurseryAdmission) error {
+
+			calls++
+			require.Equal(t, []NurseryAdmission{admission}, admissions)
+			admissions[0].Generation = chainhash.Hash{9}
+			return nil
+		},
+	})
+	req := &BumpRequest{
+		Inputs:            []input.Input{&inp},
+		NurseryAdmissions: []NurseryAdmission{admission},
+	}
+	record := tp.storeInitialRecord(req)
+	req.NurseryAdmissions[0].Generation = chainhash.Hash{8}
+	record.feeFunction = &LinearFeeFunction{}
+	record.tx = wire.NewMsgTx(2)
+	record.tx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: admission.OutPoint,
+	})
+	record.tx.AddTxOut(&wire.TxOut{Value: 1000,
+		PkScript: []byte{0x51}})
+	wallet.On("PublishTransaction", mock.Anything, mock.Anything).
+		Return(nil).Twice()
+
+	_, err := tp.broadcast(record)
+	require.NoError(t, err)
+	replacement := record.tx.Copy()
+	replacement.LockTime = 1
+	record.tx = replacement
+	_, err = tp.broadcast(record)
+	require.NoError(t, err)
+	require.Equal(t, 2, calls)
+	require.Equal(t, []NurseryAdmission{admission},
+		record.req.NurseryAdmissions)
+	require.Len(t, record.req.Inputs, 1)
+	require.Equal(t, 2, aux.called)
+	wallet.AssertExpectations(t)
 }
 
 // TestCreateAndCheckTx checks `createAndCheckTx` behaves as expected.
@@ -719,7 +1059,7 @@ func TestTxPublisherBroadcast(t *testing.T) {
 	req := createTestBumpRequest()
 
 	// Create a test tx.
-	tx := &wire.MsgTx{LockTime: 1}
+	tx := (&wire.MsgTx{LockTime: 1}).Copy()
 
 	// Create a test feerate and return it from the mock fee function.
 	feerate := chainfee.SatPerKWeight(1000)
@@ -1433,6 +1773,53 @@ func TestCreateAndPublishSuccess(t *testing.T) {
 	// Check the record is stored.
 	_, found = tp.records.Load(requestID)
 	require.True(t, found)
+
+	// An RBF attempt with a failed journal commit must not reach Wallet.
+	oldTx := record.tx
+	oldFee := record.fee
+	oldIndex := record.outpointToTxIndex
+	tp.cfg.BeforePublish = func(*wire.MsgTx, []NurseryAdmission) error {
+		return errDummy
+	}
+	resultOpt = tp.createAndPublishTx(record)
+	require.True(t, resultOpt.IsNone())
+	m.wallet.AssertNumberOfCalls(t, "PublishTransaction", 2)
+	require.Same(t, oldTx, record.tx)
+	require.Equal(t, oldFee, record.fee)
+	require.Equal(t, oldIndex, record.outpointToTxIndex)
+	active, found := tp.records.Load(requestID)
+	require.True(t, found)
+	require.Same(t, oldTx, active.tx)
+
+	// A permit hook can report an error after the wallet was called. The
+	// replacement may already be on the network, so it must stay monitored
+	// rather than restoring the prior transaction.
+	admission := NurseryAdmission{
+		OutPoint:   req.Inputs[0].OutPoint(),
+		Generation: chainhash.Hash{1}, Token: chainhash.Hash{2},
+	}
+	req.NurseryAdmissions = []NurseryAdmission{admission}
+	tp.cfg.AuxSweeper = fn.None[AuxSweeper]()
+	tp.cfg.WithPublishPermit = func(tx *wire.MsgTx,
+		admissions []NurseryAdmission,
+		attempt func(*wire.MsgTx) error) error {
+
+		require.Equal(t, []NurseryAdmission{admission}, admissions)
+		require.NoError(t, attempt(tx.Copy()))
+		return errDummy
+	}
+	m.wallet.On("PublishTransaction", mock.Anything,
+		mock.Anything).Return(nil).Once()
+	oldTx = record.tx
+	resultOpt = tp.createAndPublishTx(record)
+	result = resultOpt.UnwrapOrFail(t)
+	require.Equal(t, TxReplaced, result.Event)
+	require.Same(t, oldTx, result.ReplacedTx)
+	require.NotSame(t, oldTx, result.Tx)
+	m.wallet.AssertNumberOfCalls(t, "PublishTransaction", 3)
+	active, found = tp.records.Load(requestID)
+	require.True(t, found)
+	require.Same(t, result.Tx, active.tx)
 }
 
 // TestHandleTxConfirmed checks the expected result is returned from the method

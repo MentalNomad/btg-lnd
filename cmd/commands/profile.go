@@ -10,8 +10,8 @@ import (
 	"path"
 	"strings"
 
+	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/lncfg"
-	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/walletunlocker"
 	"github.com/urfave/cli"
 	"gopkg.in/macaroon.v2"
@@ -129,7 +129,7 @@ func profileFromContext(ctx *cli.Context, store, skipMacaroons bool) (
 	var tlsCert []byte
 	if tlsCertPath != "" && !insecure {
 		var err error
-		tlsCert, err = os.ReadFile(tlsCertPath)
+		tlsCert, err = readPublicCertificateFile(tlsCertPath)
 		if err != nil {
 			return nil, fmt.Errorf("could not load TLS cert "+
 				"file: %v", err)
@@ -167,7 +167,7 @@ func profileFromContext(ctx *cli.Context, store, skipMacaroons bool) (
 	}
 
 	// Now load and possibly encrypt the macaroon file.
-	macBytes, err := os.ReadFile(macPath)
+	macBytes, err := readPrivateCredentialFile(macPath)
 	if err != nil {
 		return nil, fmt.Errorf("unable to read macaroon path (check "+
 			"the network setting!): %v", err)
@@ -218,11 +218,14 @@ func profileFromContext(ctx *cli.Context, store, skipMacaroons bool) (
 // loadProfileFile tries to load the file specified and JSON deserialize it into
 // the profile file struct.
 func loadProfileFile(file string) (*profileFile, error) {
-	if !lnrpc.FileExists(file) {
+	if lnd.IsBitcoinAppDataPath(file) {
+		return nil, fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"profile credentials cannot be read")
+	}
+	content, err := readPrivateProfileFile(file)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, errNoProfileFile
 	}
-
-	content, err := os.ReadFile(file)
 	if err != nil {
 		return nil, fmt.Errorf("could not load profile file %s: %w",
 			file, err)
@@ -239,12 +242,16 @@ func loadProfileFile(file string) (*profileFile, error) {
 // saveProfileFile stores the given profile file struct in the specified file,
 // overwriting it if it already existed.
 func saveProfileFile(file string, f *profileFile) error {
+	if lnd.IsBitcoinAppDataPath(file) {
+		return fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"profile credentials cannot be written")
+	}
 	content, err := f.marshalJSON()
 	if err != nil {
 		return fmt.Errorf("could not marshal profile: %w", err)
 	}
 
-	return os.WriteFile(file, content, 0644)
+	return writePrivateCredentialFile(file, content)
 }
 
 // profileFile is a struct that represents the whole content of a profile file.

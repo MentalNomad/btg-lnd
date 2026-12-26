@@ -1024,7 +1024,7 @@ func (l *LightningWallet) handleFundingReserveRequest(req *InitFundingReserveMsg
 			FeeRate:      req.FundingFeePerKw,
 			ChangeAddr: func() (btcutil.Address, error) {
 				return l.NewAddress(
-					TaprootPubkey, true, DefaultAccountName,
+					WitnessPubKey, true, DefaultAccountName,
 				)
 			},
 			Musig2: req.CommitType.IsTaproot(),
@@ -2146,12 +2146,44 @@ func (l *LightningWallet) verifyFundingInputs(fundingTx *wire.MsgTx,
 
 	sigIndex := 0
 	fundingHashCache := input.NewTxSigHashesV0Only(fundingTx)
+	signingContext := input.NewSigningContext(&l.Cfg.NetParams)
 	inputScripts := remoteInputScripts
+	if len(inputScripts) != 0 {
+		missingWitnesses := 0
+		for _, txin := range fundingTx.TxIn {
+			if len(txin.Witness) == 0 {
+				missingWitnesses++
+			}
+		}
+		if len(inputScripts) < missingWitnesses {
+			return fmt.Errorf("funding transaction has %d inputs without witnesses but only %d witness scripts were supplied",
+				missingWitnesses, len(inputScripts))
+		}
+		for i := 0; i < missingWitnesses; i++ {
+			if inputScripts[i] == nil {
+				return fmt.Errorf("missing witness script for funding input %d", i)
+			}
+		}
+	}
 	for i, txin := range fundingTx.TxIn {
-		if len(inputScripts) != 0 && len(txin.Witness) == 0 {
-			// Attach the input scripts so we can verify it below.
-			txin.Witness = inputScripts[sigIndex].Witness
-			txin.SignatureScript = inputScripts[sigIndex].SigScript
+		if signingContext.IsBTG() && len(txin.Witness) == 0 &&
+			len(inputScripts) == 0 {
+			return fmt.Errorf("BTG funding input %d has no witness", i)
+		}
+		shouldVerify := len(inputScripts) != 0 && len(txin.Witness) == 0 ||
+			signingContext.IsBTG() && len(txin.Witness) != 0
+		if shouldVerify {
+			if len(txin.Witness) == 0 {
+				if sigIndex >= len(inputScripts) ||
+					inputScripts[sigIndex] == nil {
+					return fmt.Errorf("missing witness script for funding input %d", i)
+				}
+
+				// Attach the input scripts so we can verify it below.
+				txin.Witness = inputScripts[sigIndex].Witness
+				txin.SignatureScript = inputScripts[sigIndex].SigScript
+				sigIndex++
+			}
 
 			// Fetch the alleged previous output along with the
 			// pkscript referenced by this input.
@@ -2177,11 +2209,30 @@ func (l *LightningWallet) verifyFundingInputs(fundingTx *wire.MsgTx,
 				return fmt.Errorf("input to funding tx does "+
 					"not exist: %v", err)
 			}
+			if signingContext.IsBTG() {
+				witnessProgram := output.PkScript
+				if txscript.IsPayToScriptHash(output.PkScript) {
+					pushes, pushErr := txscript.PushedData(
+						txin.SignatureScript,
+					)
+					if pushErr == nil && len(pushes) == 1 {
+						witnessProgram = pushes[0]
+					}
+				}
+				if !txscript.IsPayToWitnessPubKeyHash(witnessProgram) {
+					return fmt.Errorf("BTG funding inputs require a native or nested P2WPKH witness")
+				}
+				if len(txin.Witness) != 2 || len(txin.Witness[0]) == 0 ||
+					txin.Witness[0][len(txin.Witness[0])-1] !=
+						byte(txscript.SigHashAll|txscript.SigHashForkID) {
+					return fmt.Errorf("BTG funding input signature must use SIGHASH_ALL with ForkID")
+				}
+			}
 
 			// Ensure that the witness+sigScript combo is valid.
 			vm, err := txscript.NewEngine(
 				output.PkScript, fundingTx, i,
-				txscript.StandardVerifyFlags, nil,
+				signingContext.ScriptFlags(txscript.StandardVerifyFlags), nil,
 				fundingHashCache, output.Value,
 				txscript.NewCannedPrevOutputFetcher(
 					output.PkScript, output.Value,
@@ -2195,8 +2246,6 @@ func (l *LightningWallet) verifyFundingInputs(fundingTx *wire.MsgTx,
 				return fmt.Errorf("cannot validate "+
 					"transaction: %s", err)
 			}
-
-			sigIndex++
 		}
 	}
 
@@ -2228,7 +2277,7 @@ func (l *LightningWallet) verifyCommitSig(res *ChannelReservation,
 			return err
 		}
 
-		sigHash, err := txscript.CalcWitnessSigHash(
+		sigHash, err := input.NewSigningContext(&l.Cfg.NetParams).CalcWitnessSigHash(
 			witnessScript, hashCache, txscript.SigHashAll,
 			commitTx, 0, channelValue,
 		)
@@ -2651,6 +2700,9 @@ func (l *LightningWallet) ValidateChannel(channelState *channeldb.OpenChannel,
 	fundingTx *wire.MsgTx) error {
 
 	var chanOpts []ChannelOpt
+	chanOpts = append(chanOpts, WithSigningContext(
+		input.NewSigningContext(&l.Cfg.NetParams),
+	))
 	l.Cfg.AuxLeafStore.WhenSome(func(s AuxLeafStore) {
 		chanOpts = append(chanOpts, WithLeafStore(s))
 	})
@@ -2703,6 +2755,7 @@ func (l *LightningWallet) ValidateChannel(channelState *channeldb.OpenChannel,
 	commitCtx := &chanvalidate.CommitmentContext{
 		Value:               channel.Capacity,
 		FullySignedCommitTx: signedCommitTx,
+		SigningContext:      input.NewSigningContext(&l.Cfg.NetParams),
 	}
 
 	// Finally, we'll pass in all the necessary context needed to fully
@@ -2838,25 +2891,10 @@ func ValidateUpfrontShutdown(shutdown lnwire.DeliveryAddress,
 
 	switch {
 	case scriptClass == txscript.WitnessV0PubKeyHashTy,
-		scriptClass == txscript.WitnessV0ScriptHashTy,
-		scriptClass == txscript.WitnessV1TaprootTy:
+		scriptClass == txscript.WitnessV0ScriptHashTy:
 
-		// The above three types are permitted according to BOLT#02 and
-		// BOLT#05.  Everything else is disallowed.
+		// The BTG candidate accepts SegWit-v0 shutdown scripts only.
 		return true
-
-	// In this case, we don't know about the actual script template, but it
-	// might be a witness program with versions 2-16. So we'll check that
-	// now
-	case txscript.IsWitnessProgram(shutdown):
-		version, _, err := txscript.ExtractWitnessProgramInfo(shutdown)
-		if err != nil {
-			walletLog.Warnf("unable to extract witness program "+
-				"version (script=%x): %v", shutdown, err)
-			return false
-		}
-
-		return version >= 1 && version <= 16
 
 	default:
 		return false

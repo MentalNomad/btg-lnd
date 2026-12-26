@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
@@ -411,17 +412,26 @@ mnemonicCheck:
 		StatelessInit:                      statelessInit,
 		MacaroonRootKey:                    macRootKey,
 	}
+	adminMacFile, err := reserveAdminMacFile(ctx)
+	if err != nil {
+		return err
+	}
+	if adminMacFile != nil {
+		defer adminMacFile.Close()
+	}
 	response, err := client.InitWallet(ctxc, req)
 	if err != nil {
 		return err
 	}
 
-	fmt.Println("\nlnd successfully initialized!")
-
 	if statelessInit {
-		return storeOrPrintAdminMac(ctx, response.AdminMacaroon)
+		if err := storeOrPrintAdminMac(ctx, response.AdminMacaroon,
+			adminMacFile); err != nil {
+			return err
+		}
 	}
 
+	fmt.Println("\nlnd successfully initialized!")
 	return nil
 }
 
@@ -828,6 +838,13 @@ func changePassword(ctx *cli.Context) error {
 		StatelessInit:      statelessInit,
 		NewMacaroonRootKey: ctx.Bool("new_mac_root_key"),
 	}
+	adminMacFile, err := reserveAdminMacFile(ctx)
+	if err != nil {
+		return err
+	}
+	if adminMacFile != nil {
+		defer adminMacFile.Close()
+	}
 
 	response, err := client.ChangePassword(ctxc, req)
 	if err != nil {
@@ -835,7 +852,8 @@ func changePassword(ctx *cli.Context) error {
 	}
 
 	if statelessInit {
-		return storeOrPrintAdminMac(ctx, response.AdminMacaroon)
+		return storeOrPrintAdminMac(ctx, response.AdminMacaroon,
+			adminMacFile)
 	}
 
 	return nil
@@ -916,6 +934,10 @@ func createWatchOnly(ctx *cli.Context) error {
 	}
 
 	jsonFile := lncfg.CleanAndExpandPath(ctx.Args().First())
+	if lnd.IsBitcoinAppDataPath(jsonFile) {
+		return fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"wallet data cannot be read by lncli")
+	}
 	jsonBytes, err := os.ReadFile(jsonFile)
 	if err != nil {
 		return fmt.Errorf("error reading JSON from file %v: %v",
@@ -988,6 +1010,13 @@ func createWatchOnly(ctx *cli.Context) error {
 		}
 	}
 
+	adminMacFile, err := reserveAdminMacFile(ctx)
+	if err != nil {
+		return err
+	}
+	if adminMacFile != nil {
+		defer adminMacFile.Close()
+	}
 	initResp, err := client.InitWallet(ctxc, &lnrpc.InitWalletRequest{
 		WalletPassword:  walletPassword,
 		WatchOnly:       rpcResp,
@@ -1000,27 +1029,70 @@ func createWatchOnly(ctx *cli.Context) error {
 	}
 
 	if statelessInit {
-		return storeOrPrintAdminMac(ctx, initResp.AdminMacaroon)
+		return storeOrPrintAdminMac(ctx, initResp.AdminMacaroon,
+			adminMacFile)
 	}
 
 	return nil
 }
 
-// storeOrPrintAdminMac either stores the admin macaroon to a file specified or
-// prints it to standard out, depending on the user flags set.
-func storeOrPrintAdminMac(ctx *cli.Context, adminMac []byte) error {
-	// The user specified the optional --save_to parameter. We'll save the
-	// macaroon to that file.
+// reserveAdminMacFile validates and creates the output before an RPC that may
+// initialize a wallet or rotate its admin credentials.
+func reserveAdminMacFile(ctx *cli.Context) (*os.File, error) {
+	if !ctx.IsSet(saveToFlag.Name) {
+		return nil, nil
+	}
+	macSavePath := lncfg.CleanAndExpandPath(ctx.String(saveToFlag.Name))
+	if lnd.IsBitcoinAppDataPath(macSavePath) {
+		return nil, fmt.Errorf("BTG candidate policy: Bitcoin application " +
+			"credential path cannot be written by lncli")
+	}
+	return reservePrivateAdminMacFile(macSavePath)
+}
+
+// storeOrPrintAdminMac writes to the already reserved private file or prints
+// the macaroon when the operator selected stdout.
+func storeOrPrintAdminMac(ctx *cli.Context, adminMac []byte,
+	adminMacFile *os.File) error {
+
+	if len(adminMac) == 0 {
+		return adminMacSaveFailure(errors.New(
+			"stateless RPC returned no admin macaroon"))
+	}
 	if ctx.IsSet(saveToFlag.Name) {
-		macSavePath := lncfg.CleanAndExpandPath(ctx.String(
-			saveToFlag.Name,
-		))
-		err := os.WriteFile(macSavePath, adminMac, 0644)
-		if err != nil {
-			_ = os.Remove(macSavePath)
-			return err
+		if adminMacFile == nil {
+			return adminMacSaveFailure(errors.New(
+				"admin macaroon output was not reserved"))
 		}
-		fmt.Printf("Admin macaroon saved to %s\n", macSavePath)
+		reservedInfo, err := adminMacFile.Stat()
+		if err != nil {
+			return adminMacSaveFailure(err)
+		}
+		n, err := adminMacFile.Write(adminMac)
+		if err == nil && n != len(adminMac) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return adminMacSaveFailure(err)
+		}
+		if err := adminMacFile.Sync(); err != nil {
+			return adminMacSaveFailure(err)
+		}
+		if err := adminMacFile.Close(); err != nil {
+			return adminMacSaveFailure(err)
+		}
+		pathInfo, err := os.Lstat(adminMacFile.Name())
+		if err != nil {
+			return adminMacSaveFailure(err)
+		}
+		if !pathInfo.Mode().IsRegular() ||
+			pathInfo.Mode().Perm()&0077 != 0 ||
+			!os.SameFile(reservedInfo, pathInfo) {
+
+			return adminMacSaveFailure(errors.New(
+				"reserved output path changed or is not private"))
+		}
+		fmt.Printf("Admin macaroon saved to %s\n", adminMacFile.Name())
 		return nil
 	}
 
@@ -1029,6 +1101,15 @@ func storeOrPrintAdminMac(ctx *cli.Context, adminMac []byte) error {
 	// it to standard output.
 	fmt.Printf("Admin macaroon: %s\n", hex.EncodeToString(adminMac))
 	return nil
+}
+
+// The RPC has already mutated wallet state by the time this error is returned.
+// Keep any partial reserved file for explicit operator inspection instead of
+// deleting a pathname that may have been replaced after reservation.
+func adminMacSaveFailure(err error) error {
+	return fmt.Errorf("stateless wallet RPC succeeded; admin macaroon not "+
+		"safely saved; inspect wallet state and reserved output before "+
+		"retrying: %w", err)
 }
 
 func askRecoveryWindow() (int32, error) {

@@ -149,6 +149,10 @@ type SQLQueries interface {
 	GetPruneEntriesForHeights(ctx context.Context, heights []int64) ([]sqlc.GraphPruneLog, error)
 	UpsertPruneLogEntry(ctx context.Context, arg sqlc.UpsertPruneLogEntryParams) error
 	DeletePruneLogEntriesInRange(ctx context.Context, arg sqlc.DeletePruneLogEntriesInRangeParams) error
+	PutPendingLocalEdge(ctx context.Context, scid, payload []byte) error
+	GetPendingLocalEdge(ctx context.Context, scid []byte) ([]byte, error)
+	ListPendingLocalEdges(ctx context.Context) ([]sqlc.PendingLocalEdgeRow, error)
+	DeletePendingLocalEdge(ctx context.Context, scid []byte) error
 
 	/*
 		Closed SCID table queries.
@@ -3674,7 +3678,8 @@ func (s *SQLStore) pruneGraphNodes(ctx context.Context,
 //
 // NOTE: part of the Store interface.
 func (s *SQLStore) DisconnectBlockAtHeight(ctx context.Context,
-	height uint32) ([]*models.ChannelEdgeInfo, error) {
+	height uint32, localNode ...route.Vertex) (
+	[]*models.ChannelEdgeInfo, error) {
 
 	var (
 		// Every channel having a ShortChannelID starting at 'height'
@@ -3726,6 +3731,71 @@ func (s *SQLStore) DisconnectBlockAtHeight(ctx context.Context,
 		}
 
 		removedChans = channelEdges
+		if len(localNode) != 0 {
+			for _, info := range channelEdges {
+				if info.Version != gossipV1 ||
+					(info.NodeKey1Bytes != localNode[0] &&
+						info.NodeKey2Bytes != localNode[0]) {
+
+					continue
+				}
+				scid := channelIDToBytes(info.ChannelID)
+				row, err := db.GetChannelBySCIDWithPolicies(
+					ctx, sqlc.GetChannelBySCIDWithPoliciesParams{
+						Scid:    scid,
+						Version: int16(gossipV1),
+					},
+				)
+				if err != nil {
+					return err
+				}
+				firstRow, secondRow, err :=
+					extractChannelPolicies(row)
+				if err != nil {
+					return err
+				}
+				first, second, err := getAndBuildChanPolicies(
+					ctx, s.cfg.QueryCfg, db, firstRow,
+					secondRow, info.ChannelID,
+					info.NodeKey1Bytes, info.NodeKey2Bytes,
+				)
+				if err != nil {
+					return err
+				}
+				pending := &PendingLocalEdge{
+					Info: info,
+					Policies: [2]*models.ChannelEdgePolicy{
+						first, second,
+					},
+				}
+				previous, err := db.GetPendingLocalEdge(ctx, scid)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if err == nil {
+					older, err := decodePendingLocalEdge(
+						previous,
+					)
+					if err != nil {
+						return err
+					}
+					pending = mergePendingLocalEdge(
+						older, pending,
+					)
+				}
+				encoded, err := encodePendingLocalEdge(
+					pending,
+				)
+				if err != nil {
+					return err
+				}
+				if err := db.PutPendingLocalEdge(
+					ctx, scid, encoded,
+				); err != nil {
+					return err
+				}
+			}
+		}
 
 		err = s.deleteChannels(ctx, db, chanIDsToDelete)
 		if err != nil {
@@ -3754,6 +3824,44 @@ func (s *SQLStore) DisconnectBlockAtHeight(ctx context.Context,
 	s.cacheMu.Unlock()
 
 	return removedChans, nil
+}
+
+// FetchPendingLocalEdges reads the SQL graph's durable reorg journal.
+func (s *SQLStore) FetchPendingLocalEdges(ctx context.Context) (
+	[]*PendingLocalEdge, error) {
+
+	var pending []*PendingLocalEdge
+	err := s.db.ExecTx(ctx, sqldb.ReadTxOpt(), func(db SQLQueries) error {
+		rows, err := db.ListPendingLocalEdges(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			edge, err := decodePendingLocalEdge(row.Payload)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(row.Scid,
+				channelIDToBytes(edge.Info.ChannelID)) {
+
+				return fmt.Errorf("pending local edge key mismatch")
+			}
+			pending = append(pending, edge)
+		}
+		return nil
+	}, func() { pending = nil })
+	return pending, err
+}
+
+// DeletePendingLocalEdge removes a completed SQL recovery record.
+func (s *SQLStore) DeletePendingLocalEdge(ctx context.Context,
+	chanID uint64) error {
+
+	return s.db.ExecTx(ctx, sqldb.WriteTxOpt(), func(db SQLQueries) error {
+		return db.DeletePendingLocalEdge(
+			ctx, channelIDToBytes(chanID),
+		)
+	}, func() {})
 }
 
 // AddEdgeProof sets the proof of an existing edge in the graph database.

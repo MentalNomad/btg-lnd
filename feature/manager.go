@@ -97,6 +97,10 @@ type Manager struct {
 	// lnd's config that cannot be updated at runtime (as is the case with
 	// our "standard" features that are defined in LND).
 	configFeatures map[Set]*lnwire.FeatureVector
+
+	// disabledFeatures are features that were disabled at initialization.
+	// They cannot be reintroduced by a runtime feature update.
+	disabledFeatures map[lnwire.FeatureBit]struct{}
 }
 
 // NewManager creates a new feature Manager, applying any custom modifications
@@ -109,6 +113,8 @@ func NewManager(cfg Config) (*Manager, error) {
 // to its feature sets before returning. This method accepts the setDesc as its
 // own parameter so that it can be unit tested.
 func newManager(cfg Config, desc setDesc) (*Manager, error) {
+	disabledFeatures := disabledFeatureBits(cfg)
+
 	// First build the default feature vector for all known sets.
 	fsets := make(map[Set]*lnwire.RawFeatureVector)
 	for bit, sets := range desc {
@@ -233,6 +239,11 @@ func newManager(cfg Config, desc setDesc) (*Manager, error) {
 		}
 
 		for _, custom := range cfg.CustomFeatures[set] {
+			if _, disabled := disabledFeatures[custom]; disabled {
+				return nil, fmt.Errorf("feature bit %d is disabled",
+					custom)
+			}
+
 			if custom > set.Maximum() {
 				return nil, fmt.Errorf("feature bit: %v "+
 					"exceeds set: %v maximum: %v", custom,
@@ -269,9 +280,70 @@ func newManager(cfg Config, desc setDesc) (*Manager, error) {
 	}
 
 	return &Manager{
-		fsets:          fsets,
-		configFeatures: configFeatures,
+		fsets:            fsets,
+		configFeatures:   configFeatures,
+		disabledFeatures: disabledFeatures,
 	}, nil
+}
+
+// disabledFeatureBits returns all feature bits that the manager must keep
+// disabled after applying its startup configuration.
+func disabledFeatureBits(cfg Config) map[lnwire.FeatureBit]struct{} {
+	disabled := make(map[lnwire.FeatureBit]struct{})
+	add := func(bits ...lnwire.FeatureBit) {
+		for _, bit := range bits {
+			disabled[bit] = struct{}{}
+		}
+	}
+
+	if cfg.NoAnchors {
+		add(lnwire.AnchorsZeroFeeHtlcTxOptional,
+			lnwire.AnchorsZeroFeeHtlcTxRequired)
+	}
+	if cfg.NoScriptEnforcementLease {
+		add(lnwire.ScriptEnforcedLeaseOptional,
+			lnwire.ScriptEnforcedLeaseRequired)
+	}
+	if cfg.NoAnySegwit {
+		add(lnwire.ShutdownAnySegwitOptional,
+			lnwire.ShutdownAnySegwitRequired)
+	}
+	if cfg.NoTaprootChans {
+		add(lnwire.SimpleTaprootChannelsOptionalStaging,
+			lnwire.SimpleTaprootChannelsRequiredStaging,
+			lnwire.SimpleTaprootChannelsOptionalFinal,
+			lnwire.SimpleTaprootChannelsRequiredFinal)
+	}
+	if cfg.NoTaprootOverlay {
+		add(lnwire.SimpleTaprootOverlayChansOptional,
+			lnwire.SimpleTaprootOverlayChansRequired)
+	}
+	if cfg.NoRbfCoopClose {
+		add(lnwire.RbfCoopCloseOptionalStaging,
+			lnwire.RbfCoopCloseOptional)
+	}
+
+	// Keep the full transitive dependent set disabled. A feature can depend
+	// on another feature that itself requires a gated feature.
+	changed := true
+	for changed {
+		changed = false
+		for bit, dependencies := range deps {
+			if _, alreadyDisabled := disabled[bit]; alreadyDisabled {
+				continue
+			}
+
+			for dependency := range dependencies {
+				if _, dependencyDisabled := disabled[dependency]; dependencyDisabled {
+					add(bit)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	return disabled
 }
 
 // GetRaw returns a raw feature vector for the passed set. If no set is known,
@@ -322,6 +394,11 @@ func (m *Manager) UpdateFeatureSets(
 
 		if err := newFeatures.ValidatePairs(); err != nil {
 			return err
+		}
+		for feature := range m.disabledFeatures {
+			if newFeatures.IsSet(feature) {
+				return fmt.Errorf("feature bit %d is disabled", feature)
+			}
 		}
 
 		if err := m.Get(set).ValidateUpdate(

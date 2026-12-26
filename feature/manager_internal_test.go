@@ -291,3 +291,32 @@ func TestUpdateFeatureSets(t *testing.T) {
 		})
 	}
 }
+
+// TestDisabledFeaturesCannotBeReintroduced ensures a runtime feature update
+// cannot bypass a startup policy that disables an unqualified channel type.
+func TestDisabledFeaturesCannotBeReintroduced(t *testing.T) {
+	manager, err := newManager(Config{NoAnchors: true}, testSetDesc)
+	require.NoError(t, err)
+
+	err = manager.UpdateFeatureSets(map[Set]*lnwire.RawFeatureVector{
+		SetNodeAnn: lnwire.NewRawFeatureVector(
+			lnwire.AnchorsZeroFeeHtlcTxRequired,
+		),
+	})
+	require.ErrorContains(t, err, "disabled")
+	require.False(t, manager.Get(SetNodeAnn).HasFeature(
+		lnwire.AnchorsZeroFeeHtlcTxRequired,
+	))
+}
+
+// TestDisabledFeaturesCannotBeAddedAsCustomFeatures ensures startup custom
+// feature configuration cannot re-advertise a feature disabled by policy.
+func TestDisabledFeaturesCannotBeAddedAsCustomFeatures(t *testing.T) {
+	_, err := newManager(Config{
+		NoAnchors: true,
+		CustomFeatures: map[Set][]lnwire.FeatureBit{
+			SetNodeAnn: {lnwire.AnchorsZeroFeeHtlcTxRequired},
+		},
+	}, testSetDesc)
+	require.ErrorContains(t, err, "disabled")
+}

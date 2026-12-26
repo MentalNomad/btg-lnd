@@ -458,6 +458,10 @@ type server struct {
 	// of new blocks.
 	blockbeatDispatcher *chainio.BlockbeatDispatcher
 
+	// btgFundingReorg latches Core rewinds so subsequent ordinary-channel
+	// admission checks reject and wakes the link reconciliation worker.
+	btgFundingReorg *btgFundingReorgGate
+
 	// peerAccessMan implements peer access controls.
 	peerAccessMan *accessMan
 
@@ -598,6 +602,13 @@ func parseAddr(address string, netCfg tor.Net) (net.Addr, error) {
 		return &tor.OnionAddr{OnionService: host, Port: port}, nil
 	}
 
+	// The initial BTG candidate is intentionally isolated from public peer
+	// networks. Check the raw host before ResolveTCPAddr so a hostname cannot
+	// cause DNS traffic before it is rejected.
+	if !isPrivatePeerAddress(net.JoinHostPort(host, strconv.Itoa(port))) {
+		return nil, fmt.Errorf("peer address %q is not a private IP address", host)
+	}
+
 	// If the host is part of a TCP address, we'll use the network
 	// specific ResolveTCPAddr function in order to resolve these
 	// addresses over Tor in order to prevent leaking your real IP
@@ -648,9 +659,30 @@ func noiseDial(idKey keychain.SingleKeyECDH,
 	netCfg tor.Net, timeout time.Duration) func(net.Addr) (net.Conn, error) {
 
 	return func(a net.Addr) (net.Conn, error) {
-		lnAddr := a.(*lnwire.NetAddress)
+		lnAddr, ok := a.(*lnwire.NetAddress)
+		if !ok || lnAddr == nil || lnAddr.Address == nil {
+			return nil, fmt.Errorf("invalid BTG candidate peer address: %v", a)
+		}
+		if err := validateCandidatePeerAddress(lnAddr.Address); err != nil {
+			return nil, err
+		}
 		return brontide.Dial(idKey, lnAddr, timeout, netCfg.Dial)
 	}
+}
+
+// validateCandidatePeerAddress restricts outbound candidate connections to
+// explicit private, loopback, or link-local IP addresses. In particular it
+// rejects hostnames before any dialer can resolve them.
+func validateCandidatePeerAddress(addr net.Addr) error {
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok || tcpAddr == nil || tcpAddr.IP == nil ||
+		!(tcpAddr.IP.IsLoopback() || tcpAddr.IP.IsPrivate() ||
+			tcpAddr.IP.IsLinkLocalUnicast()) {
+
+		return fmt.Errorf("peer address %q is not a private IP address", addr)
+	}
+
+	return nil
 }
 
 // newServer creates a new instance of the server which is to listen using the
@@ -658,7 +690,8 @@ func noiseDial(idKey keychain.SingleKeyECDH,
 //
 //nolint:funlen
 func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
-	dbs *DatabaseInstances, cc *chainreg.ChainControl,
+	dbs *DatabaseInstances, utxnStore *contractcourt.NurseryStore,
+	cc *chainreg.ChainControl,
 	nodeKeyDesc *keychain.KeyDescriptor,
 	chansToRestore walletunlocker.ChannelsToRecover,
 	chanPredicate chanacceptor.ChannelAcceptor,
@@ -797,6 +830,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		blockbeatDispatcher: chainio.NewBlockbeatDispatcher(
 			cc.ChainNotifier,
 		),
+		btgFundingReorg: newBTGFundingReorgGate(),
 		channelNotifier: channelnotifier.New(
 			dbs.ChanStateDB.ChannelStateDB(),
 		),
@@ -1270,14 +1304,6 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		},
 	}
 
-	utxnStore, err := contractcourt.NewNurseryStore(
-		s.cfg.ActiveNetParams.GenesisHash, dbs.ChanStateDB,
-	)
-	if err != nil {
-		srvrLog.Errorf("unable to create nursery store: %v", err)
-		return nil, err
-	}
-
 	sweeperStore, err := sweep.NewSweeperStore(
 		dbs.ChanStateDB, s.cfg.ActiveNetParams.GenesisHash,
 	)
@@ -1292,15 +1318,27 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 	)
 
 	s.txPublisher = sweep.NewTxPublisher(sweep.TxPublisherConfig{
-		Signer:     cc.Wallet.Cfg.Signer,
-		Wallet:     cc.Wallet,
+		Signer: cc.Wallet.Cfg.Signer,
+		Wallet: cc.Wallet,
+		BeforePublish: func(tx *wire.MsgTx,
+			admissions []sweep.NurseryAdmission) error {
+
+			// Tagged nursery inputs need generation validation in the
+			// same DB transaction as the journal write. The legacy
+			// nursery handoff is still untagged and remains unchanged.
+			if len(admissions) != 0 {
+				return sweep.ErrNurseryAdmissionUnvalidated
+			}
+			return sweeperStore.RecordPublishIntent(tx)
+		},
 		Estimator:  cc.FeeEstimator,
 		Notifier:   cc.ChainNotifier,
 		AuxSweeper: s.implCfg.AuxSweeper,
 	})
 
 	s.sweeper = sweep.New(&sweep.UtxoSweeperConfig{
-		FeeEstimator: cc.FeeEstimator,
+		OnNurseryAdmission: utxnStore.AcknowledgeSweeperAdmission,
+		FeeEstimator:       cc.FeeEstimator,
 		GenSweepScript: newSweepPkScriptGen(
 			cc.Wallet, s.cfg.ActiveNetParams.Params,
 		),
@@ -1323,7 +1361,10 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 		FetchClosedChannel:  s.chanStateDB.FetchClosedChannel,
 		Notifier:            cc.ChainNotifier,
 		PublishTransaction:  cc.Wallet.PublishTransaction,
+		BeforePublish:       sweeperStore.RecordPublishIntent,
 		Store:               utxnStore,
+		LatchTaggedOutbound: utxnStore.LatchTaggedOutbound,
+		DrainTaggedOutbound: utxnStore.DrainTaggedOutbound,
 		SweepInput:          s.sweeper.SweepInput,
 		Budget:              s.cfg.Sweeper.Budget,
 	})
@@ -1381,6 +1422,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 
 	//nolint:ll
 	s.chainArb = contractcourt.NewChainArbitrator(contractcourt.ChainArbitratorConfig{
+		SigningContext:         input.NewSigningContext(s.cfg.ActiveNetParams.Params),
 		ChainHash:              *s.cfg.ActiveNetParams.GenesisHash,
 		IncomingBroadcastDelta: lncfg.DefaultIncomingBroadcastDelta,
 		OutgoingBroadcastDelta: lncfg.DefaultOutgoingBroadcastDelta,
@@ -1850,6 +1892,7 @@ func newServer(ctx context.Context, cfg *Config, listenAddrs []net.Addr,
 				channel, commitHeight, 0, nil,
 				implCfg.AuxLeafStore,
 				implCfg.AuxContractResolver,
+				input.NewSigningContext(s.cfg.ActiveNetParams.Params),
 			)
 			if err != nil {
 				return nil, 0, err
@@ -2342,6 +2385,27 @@ func (s *server) Start(ctx context.Context) error {
 			return
 		}
 
+		if s.cfg.Bitcoin.Node == "bitcoind" {
+			hook, ok := s.cc.ChainNotifier.(interface {
+				SetBTGReorgHooks(func(int32), func(int32, bool),
+					func(), func(error), func(error)) error
+			})
+			if !ok {
+				startErr = errors.New("Core notifier lacks BTG reorg hooks")
+				return
+			}
+			if err := hook.SetBTGReorgHooks(
+				s.btgFundingReorg.rewind,
+				s.btgFundingReorg.resolveMissed,
+				s.btgFundingReorg.blockConnected,
+				s.btgFundingReorg.rewindFailed,
+				s.btgFundingReorg.failed,
+			); err != nil {
+				startErr = err
+				return
+			}
+		}
+
 		cleanup = cleanup.add(s.cc.ChainNotifier.Stop)
 		if err := s.cc.ChainNotifier.Start(); err != nil {
 			startErr = err
@@ -2385,6 +2449,10 @@ func (s *server) Start(ctx context.Context) error {
 		beat, err := s.getStartingBeat()
 		if err != nil {
 			startErr = err
+			return
+		}
+		if err := s.quarantineNonCanonicalFunding(); err != nil {
+			startErr = fmt.Errorf("funding location startup guard: %w", err)
 			return
 		}
 
@@ -2765,6 +2833,10 @@ func (s *server) Start(ctx context.Context) error {
 		if err := s.blockbeatDispatcher.Start(); err != nil {
 			startErr = err
 			return
+		}
+		if s.cfg.Bitcoin.Node == "bitcoind" {
+			s.wg.Add(1)
+			go s.watchBTGFundingReorg()
 		}
 
 		// Set the active flag now that we've completed the full
@@ -4594,6 +4666,8 @@ func (s *server) peerConnected(conn net.Conn, connReq *connmgr.ConnReq,
 		AuthGossiper:            s.authGossiper,
 		ChanStatusMgr:           s.chanStatusMgr,
 		ChainIO:                 s.cc.ChainIO,
+		CheckBTGFunding:         s.checkBTGFundingBeforePeer,
+		BeginBTGFundingAdd:      s.beginBTGFundingAdd,
 		FeeEstimator:            s.cc.FeeEstimator,
 		Signer:                  s.cc.Wallet.Cfg.Signer,
 		SigPool:                 s.sigPool,
@@ -5180,6 +5254,12 @@ func (s *server) removePeerUnsafe(ctx context.Context, p *peer.Brontide) {
 // NOTE: This function is safe for concurrent access.
 func (s *server) ConnectToPeer(addr *lnwire.NetAddress,
 	perm bool, timeout time.Duration) error {
+	if addr == nil || addr.Address == nil {
+		return fmt.Errorf("invalid BTG candidate peer address")
+	}
+	if err := validateCandidatePeerAddress(addr.Address); err != nil {
+		return err
+	}
 
 	targetPub := string(addr.IdentityKey.SerializeCompressed())
 
@@ -5259,6 +5339,14 @@ func (s *server) ConnectToPeer(addr *lnwire.NetAddress,
 // closed.
 func (s *server) connectToPeer(addr *lnwire.NetAddress,
 	errChan chan<- error, timeout time.Duration) {
+	if addr == nil || addr.Address == nil {
+		errChan <- fmt.Errorf("invalid BTG candidate peer address")
+		return
+	}
+	if err := validateCandidatePeerAddress(addr.Address); err != nil {
+		errChan <- err
+		return
+	}
 
 	conn, err := brontide.Dial(
 		s.identityECDH, addr, timeout, s.cfg.net.Dial,
@@ -5644,7 +5732,7 @@ func newSweepPkScriptGen(
 
 	return func() fn.Result[lnwallet.AddrWithKey] {
 		sweepAddr, err := wallet.NewAddress(
-			lnwallet.TaprootPubkey, false,
+			lnwallet.WitnessPubKey, false,
 			lnwallet.DefaultAccountName,
 		)
 		if err != nil {
